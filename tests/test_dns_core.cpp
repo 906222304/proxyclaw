@@ -302,38 +302,38 @@ void test_dns_interceptable() {
 void test_rule_only_filter_tracker_and_config() {
     // Rule-only destination evaluators ignore global RFC1918 / local-scope but
     // keep explicit per-rule dst_filter exclusions.
-    clew::DstFilter f;
-    f.exclude_cidrs.push_back(*clew::CidrRange::parse("192.168.99.0/24"));
+    clew::TrafficFilter f;
+    f.exclude_cidrs.push_back(clew::CidrRange::parse("192.168.99.0/24"));
     f.exclude_ports.push_back({853, 853});
     CHECK(clew::evaluate_destination_rule_only(&f, 0xC0A80101u, 53) == clew::IpExcludeReason::none);
-    CHECK(clew::evaluate_destination_rule_only(&f, 0xC0A86301u, 53) == clew::IpExcludeReason::rule_exclude_cidr);
+    CHECK(clew::evaluate_destination_rule_only(&f, 0xC0A86301u, 53) == clew::IpExcludeReason::rule);
     CHECK(clew::evaluate_destination_rule_only(nullptr, 0xC0A80101u, 53) == clew::IpExcludeReason::none);
 
-    clew::DstFilter port_only;
+    clew::TrafficFilter port_only;
     port_only.include_ports.push_back({443, 443});
     CHECK(clew::evaluate_destination_rule_only(&port_only, 0x08080808u, 53)
-          == clew::IpExcludeReason::rule_include_port);
+          == clew::IpExcludeReason::include_port_miss);
 
     const std::array<uint8_t, 16> v6_ll{0xfe,0x80,0,0,0,0,0,0,0,0,0,0,0,0,0,1};
     const std::array<uint8_t, 16> v6_ula{0xfd,0x00,0,0,0,0,0,0,0,0,0,0,0,0,0,1};
-    clew::DstFilter v6f;
-    v6f.exclude_cidrs.push_back(*clew::CidrRange::parse("fd00::/64"));
+    clew::TrafficFilter v6f;
+    v6f.exclude_cidrs.push_back(clew::CidrRange::parse("fd00::/64"));
     CHECK(clew::evaluate_destination_v6_rule_only(&v6f, v6_ll.data(), 53) == clew::IpExcludeReason::none);
     CHECK(clew::evaluate_destination_v6_rule_only(&v6f, v6_ula.data(), 53)
-          == clew::IpExcludeReason::rule_exclude_cidr);
+          == clew::IpExcludeReason::rule);
 
     // PolicyTable / PolicyReader rule-only evaluation.
     clew::PolicyPublisher pub;
     auto table = std::make_shared<clew::PolicyTable>();
     table->rows.resize(2);
-    table->rows[0].global_cidrs.push_back(*clew::CidrRange::parse("192.168.0.0/16"));
+    table->rows[0].global_cidrs.push_back(clew::CidrRange::parse("192.168.0.0/16"));
     table->rows[1].global_cidrs = table->rows[0].global_cidrs;
     table->rows[1].rule = f;
     pub.publish(table);
     clew::PolicyReader reader(pub);
-    CHECK(reader.evaluate(1, 0xC0A80101u, 53) == clew::IpExcludeReason::global_cidr);
+    CHECK(reader.evaluate(1, 0xC0A80101u, 53) == clew::IpExcludeReason::global);
     CHECK(reader.evaluate_rule_only(1, 0xC0A80101u, 53) == clew::IpExcludeReason::none);
-    CHECK(reader.evaluate_rule_only(1, 0xC0A86301u, 53) == clew::IpExcludeReason::rule_exclude_cidr);
+    CHECK(reader.evaluate_rule_only(1, 0xC0A86301u, 53) == clew::IpExcludeReason::rule);
 
     // UdpPortTracker dns_only state: invisible to is_active()/get(), visible to get_any_proxied().
     auto tracker = std::make_unique<clew::UdpPortTracker>();

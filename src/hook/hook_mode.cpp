@@ -43,7 +43,8 @@ reply make_reply(verdict v, uint16_t port = 0, uint32_t error = 0) {
 mode::mode(asio::io_context& ioc, strand_type& strand, domain::process_tree_manager& tree_mgr,
            const proxy_group_table& groups, Socks5UdpManager& udp_mgr, ipv6_egress& egress,
            DecisionLog* decisions, const std::atomic<bool>& ipv6_block,
-           const std::atomic<bool>& ipv6_proxy, session_limiter* tcp_limiter)
+           const std::atomic<bool>& ipv6_proxy, session_limiter* tcp_limiter,
+           DnsResolver* dns_resolver)
     : ioc_(ioc)
     , strand_(strand)
     , tree_mgr_(tree_mgr)
@@ -52,10 +53,11 @@ mode::mode(asio::io_context& ioc, strand_type& strand, domain::process_tree_mana
     , decisions_(decisions)
     , ipv6_block_(ipv6_block)
     , ipv6_proxy_(ipv6_proxy)
+    , dns_resolver_(dns_resolver)
     , self_pid_(GetCurrentProcessId())
-    , acceptor_v4_(ioc, flows_, groups, false, nullptr, tcp_limiter)
-    , acceptor_v6_(ioc, flows_, groups, true, &egress, tcp_limiter)
-    , udp_relay_(ioc, udp_mgr)
+    , acceptor_v4_(ioc, flows_, groups, false, nullptr, tcp_limiter, dns_resolver)
+    , acceptor_v6_(ioc, flows_, groups, true, &egress, tcp_limiter, dns_resolver)
+    , udp_relay_(ioc, udp_mgr, dns_resolver)
     , sweep_timer_(ioc)
 {}
 
@@ -209,24 +211,43 @@ reply mode::decide_connect(const request& req, DWORD pid) {
 
     if (!v6) {
         f.v4_host = v4_host_order(req.dst);
-        const auto why = rules.route_reason(tree, pid, false, f.v4_host, req.dst_port);
+        const bool is_dns = (req.dst_port == 53 && is_v4_dns_interceptable(f.v4_host));
+        const auto why = is_dns
+            ? rules.dns_route_reason(tree, pid, f.v4_host, req.dst_port)
+            : rules.route_reason(tree, pid, false, f.v4_host, req.dst_port);
         if (why != IpExcludeReason::none) return direct(to_decision_reason(why));
     } else {
         std::memcpy(f.v6.data(), req.dst, 16);
-        const auto why = rules.route_reason_v6(tree, pid, false, is_local_scope_ipv6(req.dst),
-                                               req.dst, req.dst_port);
-        if (why != IpExcludeReason::none) return direct(to_decision_reason(why));
-        if (!ipv6_block_.load(std::memory_order_relaxed)) return direct(decision_reason::ipv6);
-        const uint16_t p6 = relay_port_v6();
-        const bool proxy_v6 = ipv6_proxy_.load(std::memory_order_relaxed) && p6 != 0;
-        if (!proxy_v6 || egress_.unavailable(entry.group_id)) {
-            rec.reason = proxy_v6 ? decision_reason::ipv6_no_egress : decision_reason::ipv6_blocked;
-            record(req, pid, decision_proto::tcp, rec);
-            n_block_.fetch_add(1);
-            return make_reply(verdict::block, 0, WSAENETUNREACH);
+        const bool is_dns = (req.dst_port == 53 && is_v6_dns_interceptable(req.dst));
+        if (is_dns) {
+            const auto why = rules.dns_route_reason_v6(tree, pid, req.dst, req.dst_port);
+            if (why != IpExcludeReason::none) return direct(to_decision_reason(why));
+            const uint16_t p6 = relay_port_v6();
+            if (p6 == 0) {
+                if (!ipv6_block_.load(std::memory_order_relaxed)) return direct(decision_reason::ipv6);
+                rec.reason = decision_reason::ipv6_blocked;
+                record(req, pid, decision_proto::tcp, rec);
+                n_block_.fetch_add(1);
+                return make_reply(verdict::block, 0, WSAENETUNREACH);
+            }
+            f.ipv6 = true;
+            relay = p6;
+        } else {
+            const auto why = rules.route_reason_v6(tree, pid, false, is_local_scope_ipv6(req.dst),
+                                                   req.dst, req.dst_port);
+            if (why != IpExcludeReason::none) return direct(to_decision_reason(why));
+            if (!ipv6_block_.load(std::memory_order_relaxed)) return direct(decision_reason::ipv6);
+            const uint16_t p6 = relay_port_v6();
+            const bool proxy_v6 = ipv6_proxy_.load(std::memory_order_relaxed) && p6 != 0;
+            if (!proxy_v6 || egress_.unavailable(entry.group_id)) {
+                rec.reason = proxy_v6 ? decision_reason::ipv6_no_egress : decision_reason::ipv6_blocked;
+                record(req, pid, decision_proto::tcp, rec);
+                n_block_.fetch_add(1);
+                return make_reply(verdict::block, 0, WSAENETUNREACH);
+            }
+            f.ipv6 = true;
+            relay = p6;
         }
-        f.ipv6 = true;
-        relay = p6;
     }
 
     if (!flows_.publish(v6, req.src_port, f)) {
@@ -285,25 +306,36 @@ reply mode::decide_udp(const request& req, DWORD pid) {
     rec.source = origin.source;
     rec.policy_id = origin.policy_id;
 
+    bool is_dns = false;
     if (!v6) {
-        const auto why = rules.route_reason(tree, pid, true, v4_host_order(req.dst), req.dst_port);
+        const uint32_t dst_ip = v4_host_order(req.dst);
+        is_dns = (dns_resolver_ != nullptr && req.dst_port == 53 && is_v4_dns_interceptable(dst_ip));
+        const auto why = is_dns
+            ? rules.dns_route_reason(tree, pid, dst_ip, req.dst_port)
+            : rules.route_reason(tree, pid, true, dst_ip, req.dst_port);
         if (why != IpExcludeReason::none) return direct(to_decision_reason(why));
     } else {
-        const auto why = rules.route_reason_v6(tree, pid, true, is_local_scope_ipv6(req.dst),
-                                               req.dst, req.dst_port);
-        if (why != IpExcludeReason::none) return direct(to_decision_reason(why));
-        if (!ipv6_block_.load(std::memory_order_relaxed)) return direct(decision_reason::ipv6);
-        const bool proxy_v6 = ipv6_proxy_.load(std::memory_order_relaxed) && relay_port_v6() != 0;
-        if (!proxy_v6 || egress_.unavailable(entry.group_id)) {
-            rec.reason = proxy_v6 ? decision_reason::ipv6_no_egress : decision_reason::ipv6_blocked;
-            record(req, pid, decision_proto::udp, rec);
-            n_udp_block_.fetch_add(1);
-            return make_reply(verdict::block, 0, WSAENETUNREACH);
+        is_dns = (dns_resolver_ != nullptr && req.dst_port == 53 && is_v6_dns_interceptable(req.dst));
+        if (is_dns) {
+            const auto why = rules.dns_route_reason_v6(tree, pid, req.dst, req.dst_port);
+            if (why != IpExcludeReason::none) return direct(to_decision_reason(why));
+        } else {
+            const auto why = rules.route_reason_v6(tree, pid, true, is_local_scope_ipv6(req.dst),
+                                                   req.dst, req.dst_port);
+            if (why != IpExcludeReason::none) return direct(to_decision_reason(why));
+            if (!ipv6_block_.load(std::memory_order_relaxed)) return direct(decision_reason::ipv6);
+            const bool proxy_v6 = ipv6_proxy_.load(std::memory_order_relaxed) && relay_port_v6() != 0;
+            if (!proxy_v6 || egress_.unavailable(entry.group_id)) {
+                rec.reason = proxy_v6 ? decision_reason::ipv6_no_egress : decision_reason::ipv6_blocked;
+                record(req, pid, decision_proto::udp, rec);
+                n_udp_block_.fetch_add(1);
+                return make_reply(verdict::block, 0, WSAENETUNREACH);
+            }
         }
     }
 
     const uint16_t relay = udp_relay_.ensure_flow(v6, req.src_port, req.dst, req.dst_port,
-                                                  entry.group_id, pid);
+                                                  entry.group_id, pid, is_dns);
     if (relay == 0) {
         if (v6) {
             rec.reason = decision_reason::ipv6_blocked;

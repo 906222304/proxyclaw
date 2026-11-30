@@ -478,8 +478,9 @@ bool is_unroutable_udp_destination(const target& t) {
         if ((t.addr[0] & t.addr[1] & t.addr[2] & t.addr[3]) == 0xFFu) return true;
         return false;
     }
-    // IPv6 multicast ff00::/8 and link-local fe80::/10.
-    return t.addr[0] == 0xFFu || (t.addr[0] == 0xFEu && (t.addr[1] & 0xC0u) == 0x80u);
+    // IPv6 multicast ff00::/8; skip link-local fe80::/10 except port 53 (LAN router DNS).
+    if (t.addr[0] == 0xFFu) return true;
+    return t.port != 53 && t.addr[0] == 0xFEu && (t.addr[1] & 0xC0u) == 0x80u;
 }
 
 int socket_type(SOCKET s) {

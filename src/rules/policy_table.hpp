@@ -51,6 +51,24 @@ struct PolicyTable {
                                                     : rows[GLOBAL_ONLY_POLICY];
         return row.evaluate_v6(local_scope, dest_ip, host_order_port);
     }
+
+    [[nodiscard]] IpExcludeReason evaluate_rule_only(uint32_t policy_id,
+                                                     uint32_t host_order_ip,
+                                                     uint16_t host_order_port) const noexcept {
+        if (rows.empty()) return IpExcludeReason::none;
+        const auto& row = (policy_id < rows.size()) ? rows[policy_id]
+                                                    : rows[GLOBAL_ONLY_POLICY];
+        return row.evaluate_rule_only(host_order_ip, host_order_port);
+    }
+
+    [[nodiscard]] IpExcludeReason evaluate_v6_rule_only(uint32_t policy_id,
+                                                        const uint8_t* dest_ip,
+                                                        uint16_t host_order_port) const noexcept {
+        if (rows.empty()) return IpExcludeReason::none;
+        const auto& row = (policy_id < rows.size()) ? rows[policy_id]
+                                                    : rows[GLOBAL_ONLY_POLICY];
+        return row.evaluate_v6_rule_only(dest_ip, host_order_port);
+    }
 };
 
 // Publication point. One instance for the whole process.
@@ -106,6 +124,19 @@ public:
                                               uint16_t host_order_port) {
         if (publisher_.generation() != seen_generation_) refresh();
         return table_->evaluate_v6(policy_id, local_scope, dest_ip, host_order_port);
+    }
+
+    [[nodiscard]] IpExcludeReason evaluate_rule_only(uint32_t policy_id, uint32_t host_order_ip,
+                                                     uint16_t host_order_port) {
+        if (publisher_.generation() != seen_generation_) refresh();
+        return table_->evaluate_rule_only(policy_id, host_order_ip, host_order_port);
+    }
+
+    [[nodiscard]] IpExcludeReason evaluate_v6_rule_only(uint32_t policy_id,
+                                                        const uint8_t* dest_ip,
+                                                        uint16_t host_order_port) {
+        if (publisher_.generation() != seen_generation_) refresh();
+        return table_->evaluate_v6_rule_only(policy_id, dest_ip, host_order_port);
     }
 
 private:

@@ -496,14 +496,15 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(UiConfig, window_width, window_h
 
 struct DnsConfig {
     bool enabled = false;                       // Master DNS proxy switch
-    std::string mode = "forwarder";             // "forwarder" (future: "hook")
+    std::string mode = "forwarder";             // "forwarder" (future: "transparent")
     std::string upstream_host = "8.8.8.8";      // Upstream DNS server
     uint16_t upstream_port = 53;                // Upstream DNS port (fixed to 53 for now)
     std::string listen_host = "127.0.0.2";      // Local listen address (forwarder mode)
     uint16_t listen_port = 53;                  // Local listen port (forwarder mode)
+    std::vector<std::string> bypass_suffixes;   // Domains/suffixes resolved direct via local DNS
 };
 
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(DnsConfig, enabled, mode, upstream_host, upstream_port, listen_host, listen_port)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(DnsConfig, enabled, mode, upstream_host, upstream_port, listen_host, listen_port, bypass_suffixes)
 
 // TCP SYN parking: hold a connection's first SYN until the SOCKET layer has
 // decided whether to proxy it, instead of letting fresh processes' first

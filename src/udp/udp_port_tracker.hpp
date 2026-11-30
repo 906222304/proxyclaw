@@ -43,9 +43,16 @@ static_assert(std::is_trivially_copyable_v<UdpTrackerEntry>,
               "UdpTrackerEntry must stay trivially copyable — see the comment above");
 
 // A port is empty (no decision seen since its last CLOSE), direct (BIND seen,
-// not proxied, or pinned direct by the first-packet watchdog) or proxied.
+// not proxied, or pinned direct by the first-packet watchdog), proxied (all
+// UDP proxied), or dns_only (proxied process whose rule is TCP-only: non-DNS
+// UDP stays direct, port-53 DNS datagrams still route through DnsResolver).
 // The NETWORK layer parks datagrams of empty ports (udp_first_packet.hpp).
-enum class udp_slot_state : uint8_t { empty = 0, direct = 1, proxied = 2 };
+enum class udp_slot_state : uint8_t { empty = 0, direct = 1, proxied = 2, dns_only = 3 };
+
+struct UdpTrackedSlot {
+    UdpTrackerEntry entry{};
+    bool            dns_only{false};
+};
 
 // UDP port numbers are per address family: an IPv4 socket and an IPv6-only
 // socket of two different processes can hold the same port at once. Each
@@ -67,6 +74,15 @@ public:
         slot.entry = e;
         slot.owner_pid = e.pid;
         slot.state.store(udp_slot_state::proxied, std::memory_order_release);
+    }
+
+    // Write DNS-only entry for a proxied process whose rule does not cover UDP:
+    // port-53 DNS datagrams are intercepted while all other UDP passes direct.
+    void put_dns_only(udp_family f, uint16_t src_port, const UdpTrackerEntry& e) {
+        auto& slot = at(f, src_port);
+        slot.entry = e;
+        slot.owner_pid = e.pid;
+        slot.state.store(udp_slot_state::dns_only, std::memory_order_release);
     }
 
     // Decision "not proxied" (called from UDP SOCKET handler on strand).
@@ -125,6 +141,20 @@ public:
         const auto& alt = at(other(f), port);
         if (alt.state.load(std::memory_order_acquire) == udp_slot_state::proxied)
             return alt.entry;
+        return std::nullopt;
+    }
+
+    // Entry for a datagram of family `f` if the slot is `proxied` or `dns_only`.
+    std::optional<UdpTrackedSlot> get_any_proxied(udp_family f, uint16_t port) const {
+        const auto& own = at(f, port);
+        const auto s = own.state.load(std::memory_order_acquire);
+        if (s == udp_slot_state::proxied || s == udp_slot_state::dns_only)
+            return UdpTrackedSlot{own.entry, s == udp_slot_state::dns_only};
+        if (s != udp_slot_state::empty) return std::nullopt;
+        const auto& alt = at(other(f), port);
+        const auto sa = alt.state.load(std::memory_order_acquire);
+        if (sa == udp_slot_state::proxied || sa == udp_slot_state::dns_only)
+            return UdpTrackedSlot{alt.entry, sa == udp_slot_state::dns_only};
         return std::nullopt;
     }
 

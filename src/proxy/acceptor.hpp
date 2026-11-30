@@ -32,7 +32,8 @@ public:
                    const proxy_group_table& groups,
                    ipv6_flow_table<>* v6_flows = nullptr,
                    ipv6_egress* egress = nullptr,
-                   session_limiter* limiter = nullptr)
+                   session_limiter* limiter = nullptr,
+                   DnsResolver* dns_resolver = nullptr)
         : ioc_(ioc)
         , tracker_(tracker)
         , strand_(strand)
@@ -40,6 +41,7 @@ public:
         , v6_flows_(v6_flows)
         , egress_(egress)
         , limiter_(limiter)
+        , dns_resolver_(dns_resolver)
     {}
 
     // Start listening. Returns the bound port. The IPv6 instance returns 0
@@ -89,6 +91,7 @@ private:
     ipv6_flow_table<>* v6_flows_;
     ipv6_egress* egress_;
     session_limiter* limiter_;
+    DnsResolver* dns_resolver_;
 
     std::unique_ptr<tcp::acceptor> acceptor_;
     uint16_t port_{0};
@@ -144,12 +147,14 @@ private:
             if (v6_flows_)
                 asio::co_spawn(asio::make_strand(ioc_),
                     handle_connection_v6(std::move(sock), *v6_flows_, groups_, egress_,
-                                         std::chrono::seconds(10), limiter_, std::move(active_permit)),
+                                         std::chrono::seconds(10), limiter_, std::move(active_permit),
+                                         dns_resolver_),
                     asio::detached);
             else
                 asio::co_spawn(asio::make_strand(ioc_),
                     handle_connection(std::move(sock), tracker_, strand_, groups_,
-                                      std::chrono::seconds(10), limiter_, std::move(active_permit)),
+                                      std::chrono::seconds(10), limiter_, std::move(active_permit),
+                                      dns_resolver_),
                     asio::detached);
         }
     }

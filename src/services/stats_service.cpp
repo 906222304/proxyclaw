@@ -65,6 +65,7 @@ nlohmann::json stats_service::get_stats() const {
         j["ipv6_proxied"] = {{"tcp", proxied("socket")}, {"udp", proxied("udp_socket")}};
         if (t.contains("ipv6")) j["ipv6"] = t["ipv6"];
         if (t.contains("dns")) j["dns"] = t["dns"];
+        if (t.contains("dns_resolver")) j["dns_resolver"] = t["dns_resolver"];
         if (t.contains("interception")) j["interception"] = t["interception"];
         if (t.contains("decisions")) j["decisions"] = t["decisions"];
         if (t.contains("perf")) j["perf"] = t["perf"];

@@ -39,14 +39,18 @@ API = "http://127.0.0.1:18080/api"
 SYSTEM_CURL = pathlib.Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "curl.exe"
 
 
+UDP_ECHO_PORT = 5354
+
+
 class Socks5Server:
     """Minimal SOCKS5 CONNECT relay that records every requested destination."""
 
-    def __init__(self, auth: tuple[str, str] | None = None) -> None:
+    def __init__(self, auth: tuple[str, str] | None = None, refuse_udp: bool = False) -> None:
         self.lock = threading.Lock()
         self.seen: list[tuple[str, int]] = []
         self.seen_udp: list[tuple[str, int]] = []
         self.auth = auth
+        self.refuse_udp = refuse_udp
         # When set, IPv6 (ATYP 4) CONNECTs are refused with this REP: a proxy
         # without IPv6 egress (ipv6.mode = proxy fallback, ipv6_egress.hpp).
         self.v6_rep: int | None = None
@@ -112,6 +116,9 @@ class Socks5Server:
             with self.lock:
                 self.seen.append((host, port))
             if cmd == 3:
+                if self.refuse_udp:
+                    conn.sendall(b"\x05\x07\x00\x01" + b"\x00" * 6)
+                    return
                 self._udp_associate(conn)
                 return
             if cmd != 1:
@@ -183,6 +190,12 @@ class Socks5Server:
                             port = struct.unpack("!H", data[8:10])[0]
                             with self.lock:
                                 self.seen_udp.append((host, port))
+                            if port == UDP_ECHO_PORT:
+                                # Synthetic non-53 multi-peer UDP echo responder so
+                                # generic UDP relay tests stay decoupled from port-53
+                                # DNS rewriting and caching.
+                                relay.sendto(data[:10] + b"pc-echo:" + data[10:], client)
+                                continue
                             out.sendto(data[10:], (host, port))
                         else:
                             data, src = out.recvfrom(65535)
@@ -258,13 +271,21 @@ CASES = [
 
 
 # UDP cases: a copy of python.exe (named so one rule matches it) runs
-# UDP_PROBE, which sends DNS queries to two resolvers from ONE socket and
-# checks every reply comes back from the resolver it asked, with its id.
-# (rule, resolvers, expected resolvers seen at the SOCKS5 UDP relay)
+# UDP_PROBE, which sends datagrams from ONE socket to one or two peers and
+# checks every reply comes back from the peer it asked, with its id.
+# Proxied targets use UDP_ECHO_PORT (synthetic echo in Socks5Server);
+# direct-excluded targets use real public DNS (port 53).
+# (rule, ["ip:port", ...], expected (ip, port) tuples seen at SOCKS5 UDP relay)
 UDP_CASES = [
-    (rule("udp2dst", "udp"), ["1.1.1.1", "8.8.8.8"], {"1.1.1.1", "8.8.8.8"}),
-    (rule("udpexc", "udp", exclude_cidrs=["8.8.8.0/24"]), ["1.1.1.1", "8.8.8.8"], {"1.1.1.1"}),
-    (rule("udpport", "udp", include_ports=["5353"]), ["1.1.1.1"], set()),
+    (rule("udp2dst", "udp"),
+     [f"1.1.1.1:{UDP_ECHO_PORT}", f"8.8.8.8:{UDP_ECHO_PORT}"],
+     {("1.1.1.1", UDP_ECHO_PORT), ("8.8.8.8", UDP_ECHO_PORT)}),
+    (rule("udpexc", "udp", exclude_cidrs=["8.8.8.0/24"]),
+     [f"1.1.1.1:{UDP_ECHO_PORT}", "8.8.8.8:53"],
+     {("1.1.1.1", UDP_ECHO_PORT)}),
+    (rule("udpport", "udp", include_ports=["5353"]),
+     ["1.1.1.1:53"],
+     set()),
 ]
 
 # Decision record (v0.14 #2): a copy of python.exe named for this rule holds
@@ -292,41 +313,49 @@ sys.stdin.readline()
 
 UDP_PROBE = r"""
 import random, socket, struct, sys, time
-servers = sys.argv[1:]
+targets = []
+for raw in sys.argv[1:]:
+    host, port = raw.split(":") if ":" in raw else (raw, "5354")
+    targets.append((host, int(port)))
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 s.settimeout(1.0)
 # No bind, no wait: the first sendto() binds implicitly and goes out at once,
 # before the SOCKET layer has handled the BIND. First-packet parking must hold
-# it for the decision; a direct leak shows up as a resolver missing at the
-# relay (the direct reply still arrives, so the probe itself would pass).
-def query(txid, name):
+# it for the decision; a direct leak shows up as a peer missing at the relay.
+def dns_query(txid, name):
     q = struct.pack("!HHHHHH", txid, 0x0100, 1, 0, 0, 0)
     for part in name.split("."):
         q += bytes([len(part)]) + part.encode()
     return q + b"\0" + struct.pack("!HH", 1, 1)
 want = {}
 for attempt in range(3):
-    for i, srv in enumerate(servers):
-        if srv in want.values() and attempt == 0:
+    for host, port in targets:
+        if (host, port) in want.values() and attempt == 0:
             continue
         txid = random.randint(1, 65535)
-        want[txid] = srv
-        s.sendto(query(txid, "example.com"), (srv, 53))   # back to back, same socket
+        want[txid] = (host, port)
+        pkt = dns_query(txid, "example.com") if port == 53 else struct.pack("!H", txid) + b"pc-udp"
+        s.sendto(pkt, (host, port))   # back to back, same socket
     got = {}
     deadline = time.time() + 3
-    while time.time() < deadline and len(got) < len(servers):
+    while time.time() < deadline and len(got) < len(targets):
         try:
             data, src = s.recvfrom(4096)
         except socket.timeout:
             continue
-        txid = struct.unpack("!H", data[:2])[0]
+        if src[1] == 53 and len(data) >= 12:
+            txid = struct.unpack("!H", data[:2])[0]
+        elif data.startswith(b"pc-echo:") and len(data) >= 10:
+            txid = struct.unpack("!H", data[8:10])[0]
+        else:
+            continue
         if txid not in want:
             continue
-        if src[0] != want[txid] or src[1] != 53:
+        if (src[0], src[1]) != want[txid]:
             print(f"WRONG-SOURCE txid={txid} asked={want[txid]} got={src[0]}:{src[1]}")
             sys.exit(3)
-        got[src[0]] = txid
-    if len(got) == len(servers):
+        got[f"{src[0]}:{src[1]}"] = txid
+    if len(got) == len(targets):
         print("OK " + " ".join(sorted(got)))
         sys.exit(0)
 print("TIMEOUT got=" + ",".join(sorted(got)))
@@ -761,15 +790,15 @@ s.settimeout(1.0)
 print("PORT", s.getsockname()[1], flush=True)
 for _ in sys.stdin:
     txid = random.randint(1, 65535)
-    q = struct.pack("!HHHHHH", txid, 0x0100, 1, 0, 0, 0) + b"\x07example\x03com\x00" + struct.pack("!HH", 1, 1)
+    q = struct.pack("!H", txid) + b"pc-fam"
     ok = False
     for attempt in range(3):
-        s.sendto(q, ("1.1.1.1", 53))
+        s.sendto(q, ("1.1.1.1", 5354))
         try:
             while True:
                 data, src = s.recvfrom(4096)
-                if data[:2] == q[:2]:
-                    ok = src == ("1.1.1.1", 53)
+                if data.startswith(b"pc-echo:") and data[8:10] == q[:2]:
+                    ok = src == ("1.1.1.1", 5354)
                     break
         except socket.timeout:
             continue
@@ -805,7 +834,7 @@ def run_udp_family_case(probe: pathlib.Path, work: pathlib.Path, socks: "Socks5S
             a.stdin.flush()
             got = a.stdout.readline().strip()
             time.sleep(0.3)
-            relayed = ("1.1.1.1", 53) in socks.take_udp()
+            relayed = ("1.1.1.1", UDP_ECHO_PORT) in socks.take_udp()
             _check(failures, name, got == "OK" and relayed,
                    {"port": port, "probe": got, "relayed": relayed})
 
@@ -827,6 +856,198 @@ def run_udp_family_case(probe: pathlib.Path, work: pathlib.Path, socks: "Socks5S
         for p in (a, b):
             if p and p.poll() is None:
                 p.kill()
+
+
+# Per-process DNS core engine (v0.19 #1): TCP-only rules still intercept
+# UDP:53 & TCP:53 (including private LAN router DNS 192.168.254.1:53), cache
+# by TTL, answer AAAA NODATA when ipv6.mode == block, respect bypass_suffixes,
+# return fail-closed SERVFAIL on unreachable proxy, and fall back to TCP when
+# SOCKS5 refuses UDP ASSOCIATE.
+DNS_TCP_RULE   = rule("dnstcp", "tcp")
+DNS_DEAD_RULE  = {**rule("dnsdead", "tcp"), "proxy_group_id": 2}
+DNS_TCPFB_RULE = {**rule("dnstcpfb", "tcp"), "proxy_group_id": 5}
+DNS_CORE_CHECKS = 7
+
+DNS_CORE_PROBE = r"""
+import json, socket, struct, sys
+
+mode, dst_ip, qname, txid_s = sys.argv[1:5]
+txid = int(txid_s, 0)
+qtype = 28 if mode == "udp_aaaa" else 1
+
+def build_query(tid, name, qt):
+    q = struct.pack("!HHHHHH", tid, 0x0100, 1, 0, 0, 0)
+    for part in name.rstrip(".").split("."):
+        q += bytes([len(part)]) + part.encode("ascii")
+    return q + b"\0" + struct.pack("!HH", qt, 1)
+
+pkt = build_query(txid, qname, qtype)
+out = {"ok": False}
+try:
+    if mode.startswith("udp_"):
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.settimeout(8.0)
+        try:
+            for _ in range(2):
+                s.sendto(pkt, (dst_ip, 53))
+                try:
+                    data, src = s.recvfrom(4096)
+                except socket.timeout:
+                    continue
+                if len(data) >= 12 and struct.unpack("!H", data[:2])[0] == txid and (data[2] & 0x80):
+                    out = {
+                        "ok": True,
+                        "src": [src[0], src[1]],
+                        "rcode": data[3] & 0x0F,
+                        "ancount": struct.unpack("!H", data[6:8])[0],
+                    }
+                    break
+        finally:
+            s.close()
+    elif mode == "tcp_a":
+        s = socket.create_connection((dst_ip, 53), timeout=10.0)
+        s.settimeout(10.0)
+        try:
+            s.sendall(struct.pack("!H", len(pkt)) + pkt)
+            hdr = b""
+            while len(hdr) < 2:
+                chunk = s.recv(2 - len(hdr))
+                if not chunk:
+                    raise EOFError("short tcp dns len")
+                hdr += chunk
+            rlen = struct.unpack("!H", hdr)[0]
+            data = b""
+            while len(data) < rlen:
+                chunk = s.recv(rlen - len(data))
+                if not chunk:
+                    raise EOFError("short tcp dns body")
+                data += chunk
+            if len(data) >= 12 and struct.unpack("!H", data[:2])[0] == txid and (data[2] & 0x80):
+                out = {
+                    "ok": True,
+                    "rcode": data[3] & 0x0F,
+                    "ancount": struct.unpack("!H", data[6:8])[0],
+                }
+        finally:
+            s.close()
+except Exception as e:
+    out["error"] = repr(e)
+print(json.dumps(out))
+"""
+
+
+def _run_dns_probe(exe_path: pathlib.Path, script: pathlib.Path,
+                   mode: str, dst_ip: str, qname: str, txid: int) -> dict:
+    res = subprocess.run([str(exe_path), str(script), mode, dst_ip, qname, hex(txid)],
+                         capture_output=True, text=True, timeout=30)
+    try:
+        return json.loads(res.stdout.strip().splitlines()[-1])
+    except Exception:  # noqa: BLE001
+        return {"ok": False, "rc": res.returncode, "stdout": res.stdout[-200:], "stderr": res.stderr[-200:]}
+
+
+def run_dns_core_cases(dns_tcp_probe: pathlib.Path, dns_dead_probe: pathlib.Path,
+                       dns_tcpfb_probe: pathlib.Path, work: pathlib.Path,
+                       socks: "Socks5Server", tcp_only_socks: "Socks5Server",
+                       token: str, failures: list[str]) -> None:
+    script = work / "dns_core_probe.py"
+    script.write_text(DNS_CORE_PROBE, encoding="utf-8")
+
+    def dr_stats() -> dict:
+        return api_get("/stats", token).get("dns_resolver") or {}
+
+    # 1. TCP-only rule UDP:53 to private LAN router IP -> proxied & rewritten to 8.8.8.8:53.
+    socks.take()
+    socks.take_udp()
+    st0 = dr_stats()
+    r1 = _run_dns_probe(dns_tcp_probe, script, "udp_a", "192.168.254.1", "example.com", 0x3101)
+    time.sleep(0.2)
+    st1 = dr_stats()
+    seen_udp1 = socks.take_udp()
+    _check(failures, "e2e_dns udp:53 LAN on tcp rule",
+           r1.get("ok") is True and r1.get("rcode") == 0 and r1.get("ancount", 0) >= 1
+           and r1.get("src") == ["192.168.254.1", 53]
+           and ("8.8.8.8", 53) in seen_udp1
+           and st1.get("proxied_udp", 0) - st0.get("proxied_udp", 0) >= 1,
+           {"reply": r1, "seen_udp": seen_udp1, "delta_udp": st1.get("proxied_udp", 0) - st0.get("proxied_udp", 0)})
+
+    # 2. Second identical query hits DnsCache with new TXID and zero upstream traffic.
+    socks.take_udp()
+    st0 = dr_stats()
+    r2 = _run_dns_probe(dns_tcp_probe, script, "udp_a", "192.168.254.1", "example.com", 0x3102)
+    time.sleep(0.2)
+    st1 = dr_stats()
+    seen_udp2 = socks.take_udp()
+    _check(failures, "e2e_dns ttl cache hit",
+           r2.get("ok") is True and r2.get("rcode") == 0 and r2.get("ancount", 0) >= 1
+           and not seen_udp2
+           and st1.get("cache_hits", 0) - st0.get("cache_hits", 0) >= 1,
+           {"reply": r2, "seen_udp": seen_udp2, "delta_hits": st1.get("cache_hits", 0) - st0.get("cache_hits", 0)})
+
+    # 3. TCP:53 to private LAN router IP on TCP-only rule served via DnsResolver.
+    socks.take()
+    socks.take_udp()
+    r3 = _run_dns_probe(dns_tcp_probe, script, "tcp_a", "192.168.254.1", "one.one.one.one", 0x3103)
+    time.sleep(0.2)
+    seen_tcp3, seen_udp3 = socks.take(), socks.take_udp()
+    _check(failures, "e2e_dns tcp:53 LAN rewritten",
+           r3.get("ok") is True and r3.get("rcode") == 0 and r3.get("ancount", 0) >= 1
+           and (("8.8.8.8", 53) in seen_udp3 or ("8.8.8.8", 53) in seen_tcp3),
+           {"reply": r3, "seen_tcp": seen_tcp3, "seen_udp": seen_udp3})
+
+    # 4. ipv6.mode == block -> instant AAAA NODATA without hitting upstream.
+    socks.take_udp()
+    st0 = dr_stats()
+    r4 = _run_dns_probe(dns_tcp_probe, script, "udp_aaaa", "192.168.254.1", "example.com", 0x3104)
+    time.sleep(0.2)
+    st1 = dr_stats()
+    seen_udp4 = socks.take_udp()
+    _check(failures, "e2e_dns ipv6 block AAAA NODATA",
+           r4.get("ok") is True and r4.get("rcode") == 0 and r4.get("ancount") == 0
+           and not seen_udp4
+           and st1.get("blocked_aaaa", 0) - st0.get("blocked_aaaa", 0) >= 1,
+           {"reply": r4, "seen_udp": seen_udp4, "delta_aaaa": st1.get("blocked_aaaa", 0) - st0.get("blocked_aaaa", 0)})
+
+    # 5. Built-in (.lan) and custom (corp.pc-e2e.test) bypass_suffixes go direct.
+    socks.take_udp()
+    st0 = dr_stats()
+    r5a = _run_dns_probe(dns_tcp_probe, script, "udp_a", "1.1.1.1", "router.lan", 0x3105)
+    r5b = _run_dns_probe(dns_tcp_probe, script, "udp_a", "1.1.1.1", "app.corp.pc-e2e.test", 0x3106)
+    time.sleep(0.2)
+    st1 = dr_stats()
+    seen_udp5 = socks.take_udp()
+    _check(failures, "e2e_dns bypass suffixes direct",
+           r5a.get("ok") is True and r5b.get("ok") is True
+           and not seen_udp5
+           and st1.get("bypassed", 0) - st0.get("bypassed", 0) >= 2,
+           {"lan": r5a, "custom": r5b, "seen_udp": seen_udp5,
+            "delta_bypassed": st1.get("bypassed", 0) - st0.get("bypassed", 0)})
+
+    # 6. Dead upstream proxy -> fail-closed SERVFAIL (rcode 2), never direct leak.
+    st0 = dr_stats()
+    r6 = _run_dns_probe(dns_dead_probe, script, "udp_a", "192.168.254.1", "failclosed.example.com", 0x3107)
+    time.sleep(0.2)
+    st1 = dr_stats()
+    _check(failures, "e2e_dns dead proxy SERVFAIL",
+           r6.get("ok") is True and r6.get("rcode") == 2
+           and st1.get("failed", 0) - st0.get("failed", 0) >= 1,
+           {"reply": r6, "delta_failed": st1.get("failed", 0) - st0.get("failed", 0)})
+
+    # 7. SOCKS5 refuses UDP ASSOCIATE -> automatic SOCKS5 TCP DNS fallback.
+    tcp_only_socks.take()
+    st0 = dr_stats()
+    r7 = _run_dns_probe(dns_tcpfb_probe, script, "udp_a", "192.168.254.1", "cloudflare.com", 0x3108)
+    time.sleep(0.2)
+    st1 = dr_stats()
+    seen_tcp7 = tcp_only_socks.take()
+    _check(failures, "e2e_dns udp-refused tcp fallback",
+           r7.get("ok") is True and r7.get("rcode") == 0 and r7.get("ancount", 0) >= 1
+           and ("8.8.8.8", 53) in seen_tcp7
+           and st1.get("tcp_fallbacks", 0) - st0.get("tcp_fallbacks", 0) >= 1
+           and st1.get("proxied_tcp", 0) - st0.get("proxied_tcp", 0) >= 1,
+           {"reply": r7, "seen_tcp": seen_tcp7,
+            "delta_fb": st1.get("tcp_fallbacks", 0) - st0.get("tcp_fallbacks", 0),
+            "delta_tcp": st1.get("proxied_tcp", 0) - st0.get("proxied_tcp", 0)})
 
 
 DECISION_CHECKS = 6   # run_decision_case: via proxy, proxied row, excluded row, conflict, stale, survives delete
@@ -952,8 +1173,14 @@ def main() -> int:
     work = pathlib.Path(tempfile.mkdtemp(prefix="pc_e2e_rules_"))
     socks = Socks5Server()
     auth_socks = Socks5Server(auth=(AUTH_USER, AUTH_PASS))
+    tcp_only_socks = Socks5Server(refuse_udp=True)
     token = secrets.token_hex(32)
 
+    all_rules = (
+        [c[0] for c in CASES] + [c[0] for c in UDP_CASES] + [c[0] for c in V6_CASES]
+        + [DECISION_RULE, DECISION_SHADOW, UDP_FAMILY_RULE, CHILD_EXCL_RULE, AUTH_RULE,
+           DNS_TCP_RULE, DNS_DEAD_RULE, DNS_TCPFB_RULE]
+    )
     config = {
         "version": 2,
         "default_proxy": {"type": "socks5", "host": "127.0.0.1", "port": socks.port},
@@ -972,12 +1199,14 @@ def main() -> int:
             {"id": 4, "name": "badauth", "host": "127.0.0.1", "port": auth_socks.port,
              "type": "socks5", "test_url": "http://1.1.1.1/",
              "user": AUTH_USER, "password": "wrong_password"},
+            # UDP ASSOCIATE refused -> tests automatic SOCKS5 TCP DNS fallback (id 5)
+            {"id": 5, "name": "tcponly", "host": "127.0.0.1", "port": tcp_only_socks.port,
+             "type": "socks5", "test_url": "http://1.1.1.1/"},
         ],
-        "next_group_id": 5,
-        "auto_rules": [c[0] for c in CASES] + [c[0] for c in UDP_CASES] + [c[0] for c in V6_CASES]
-                      + [DECISION_RULE, DECISION_SHADOW, UDP_FAMILY_RULE, CHILD_EXCL_RULE, AUTH_RULE],
+        "next_group_id": 6,
+        "auto_rules": all_rules,
         "log_level": "debug",
-        "dns": {"enabled": False},
+        "dns": {"enabled": False, "bypass_suffixes": ["corp.pc-e2e.test"]},
     }
     cfg_path = work / "proxyclaw.json"
     cfg_path.write_text(json.dumps(config, indent=2), encoding="utf-8")
@@ -1031,6 +1260,15 @@ def main() -> int:
     auth_py_probe = py_dir / AUTH_RULE["process_name"]
     shutil.copy2(sys.executable, auth_py_probe)
     udp_probes[AUTH_RULE["id"]] = auth_py_probe
+    dns_tcp_probe = py_dir / DNS_TCP_RULE["process_name"]
+    shutil.copy2(sys.executable, dns_tcp_probe)
+    udp_probes[DNS_TCP_RULE["id"]] = dns_tcp_probe
+    dns_dead_probe = py_dir / DNS_DEAD_RULE["process_name"]
+    shutil.copy2(sys.executable, dns_dead_probe)
+    udp_probes[DNS_DEAD_RULE["id"]] = dns_dead_probe
+    dns_tcpfb_probe = py_dir / DNS_TCPFB_RULE["process_name"]
+    shutil.copy2(sys.executable, dns_tcpfb_probe)
+    udp_probes[DNS_TCPFB_RULE["id"]] = dns_tcpfb_probe
 
     env = dict(os.environ, PROXYCLAW_API_TOKEN=token)
     proc = subprocess.Popen([str(exe), "--minimized", "--dev-hooks", "--config", str(cfg_path)],
@@ -1045,7 +1283,7 @@ def main() -> int:
                 rules = api_get("/auto-rules", token)
                 # tree_ready: initial process rundown verified (builds
                 # without the flag are not waited on).
-                if (len(rules) >= len(CASES) + len(UDP_CASES) + len(V6_CASES) + 5
+                if (len(rules) >= len(all_rules)
                         and api_get("/stats", token).get("tree_ready", True)):
                     break
             except Exception:
@@ -1102,12 +1340,12 @@ def main() -> int:
                {"rc": res.returncode, "http": res.stdout, "seen": seen_auth})
 
         auth_socks.take_udp()
-        res = subprocess.run([str(auth_py_probe), str(udp_script), "1.1.1.1"],
+        res = subprocess.run([str(auth_py_probe), str(udp_script), f"1.1.1.1:{UDP_ECHO_PORT}"],
                              capture_output=True, text=True, timeout=30)
         time.sleep(0.3)
-        relayed_auth = {host for host, port in auth_socks.take_udp() if port == 53}
+        relayed_auth = set(auth_socks.take_udp())
         _check(failures, "e2e_auth udp",
-               res.returncode == 0 and relayed_auth == {"1.1.1.1"},
+               res.returncode == 0 and ("1.1.1.1", UDP_ECHO_PORT) in relayed_auth,
                {"rc": res.returncode, "relayed": sorted(relayed_auth),
                 "stdout": res.stdout.strip(), "stderr": res.stderr.strip()[-160:]})
 
@@ -1116,13 +1354,16 @@ def main() -> int:
             res = subprocess.run([str(udp_probes[r["id"]]), str(udp_script), *servers],
                                  capture_output=True, text=True, timeout=30)
             time.sleep(0.3)
-            relayed = {host for host, port in socks.take_udp() if port == 53}
+            relayed = set(socks.take_udp())
             ok = res.returncode == 0 and relayed == expect_relayed
             verdict = "PASS" if ok else "FAIL"
-            print(f"{verdict} {r['id']:<12} udp {','.join(servers):<17} expect_relayed={sorted(expect_relayed)}"
+            print(f"{verdict} {r['id']:<12} udp {','.join(servers):<28} expect_relayed={sorted(expect_relayed)}"
                   f" got_relayed={sorted(relayed)} probe_rc={res.returncode} {res.stdout.strip()} {res.stderr.strip()[-200:]}")
             if not ok:
                 failures.append(f"{r['id']} udp")
+
+        run_dns_core_cases(dns_tcp_probe, dns_dead_probe, dns_tcpfb_probe,
+                           work, socks, tcp_only_socks, token, failures)
 
         run_v6_cases(udp_probes, v6_script, token, failures, v6_proxy_script, socks,
                      v6_udp_proxy_script)
@@ -1149,10 +1390,10 @@ def main() -> int:
                AUTH_PASS not in log_text and "wrong_password" not in log_text,
                {"log_exists": log.exists()})
         if failures and log.exists():
-            print("---- proxyclaw.log (WD-SOCKET / RULE lines, last 80) ----")
+            print("---- proxyclaw.log (WD-SOCKET / RULE / DNS lines, last 80) ----")
             lines = [l for l in log_text.splitlines()
                      if "WD-SOCKET" in l or "[RULE]" in l or "[E]" in l or "UDP" in l
-                     or "V6" in l or "IPv6" in l or "SOCKS5" in l]
+                     or "V6" in l or "IPv6" in l or "SOCKS5" in l or "DNS" in l]
             print("\n".join(lines[-80:]))
         for path in udp_probes.values():
             path.unlink(missing_ok=True)
@@ -1160,7 +1401,8 @@ def main() -> int:
             shutil.rmtree(work, ignore_errors=True)
 
     total = (sum(len(c[1]) for c in CASES) + len(UDP_CASES) + len(V6_CASES) + 2 + len(SPEED_CASES)
-             + DECISION_CHECKS + UDP_FAMILY_CHECKS + CHILD_EXCL_CHECKS + AUTH_CHECKS)
+             + DECISION_CHECKS + UDP_FAMILY_CHECKS + CHILD_EXCL_CHECKS + AUTH_CHECKS
+             + DNS_CORE_CHECKS)
     print(f"{total - len(failures)}/{total} passed")
     return 1 if failures else 0
 

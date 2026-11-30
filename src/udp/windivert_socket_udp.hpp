@@ -291,21 +291,48 @@ private:
         // no remote and stays the per-port decision, since a dual-stack
         // socket bound on the IPv6 layer may still send IPv4. A proxied
         // port's IPv6 datagrams follow ipv6.mode per packet in the NETWORK
-        // workers (proxy: relayed, block: dropped); the record says which.
+        // workers (proxy: relayed, block: dropped); port-53 DNS datagrams on
+        // any proxied or dns_only slot route through DnsResolver.
         if (addr.Event == WINDIVERT_EVENT_SOCKET_CONNECT &&
             is_unmanaged_ipv6(addr.IPv6 != 0, addr.Socket.RemoteAddr)) {
             ipv6_unmanaged_count_.fetch_add(1, std::memory_order_relaxed);
             DecisionRecord rec;
             rec.flags  = decision_flags::IPV6;
             const auto port = static_cast<uint16_t>(addr.Socket.LocalPort);
-            if (!tracker_.is_active(udp_family::v6, port)) {
-                rec.reason = decision_reason::not_proxied;
-            } else if (ipv6_block_ && ipv6_block_->load(std::memory_order_relaxed) &&
-                       ipv6_proxy_ && ipv6_proxy_->load(std::memory_order_relaxed)) {
-                const auto t = tracker_.get(udp_family::v6, port);
+            const auto remote_port = static_cast<uint16_t>(addr.Socket.RemotePort);
+            auto any = tracker_.get_any_proxied(udp_family::v6, port);
+            const auto remote = ipv6_bytes_from_socket(addr.Socket.RemoteAddr);
+            if (!any && remote_port == 53 && is_v6_dns_interceptable(remote.data()) &&
+                addr.Socket.ProcessId != self_pid_) {
+                if (!resolve_unknown_pid_ || resolve_unknown_pid_(addr.Socket.ProcessId)) {
+                    const uint32_t idx = tree_.find_by_pid(addr.Socket.ProcessId);
+                    if (idx != INVALID_IDX) {
+                        const auto& entry = tree_.at(idx);
+                        if (entry.alive && entry.is_proxied()) {
+                            UdpTrackerEntry te{};
+                            te.group_id  = entry.group_id;
+                            te.pid       = addr.Socket.ProcessId;
+                            te.policy_id = rules_.policy_id_for(tree_, addr.Socket.ProcessId);
+                            tracker_.put_dns_only(udp_family::v6, port, te);
+                            notify(port);
+                            any = UdpTrackedSlot{te, true};
+                        }
+                    }
+                }
+            }
+            if (any && remote_port == 53 && is_v6_dns_interceptable(remote.data()) &&
+                rules_.dns_route_reason_v6(tree_, addr.Socket.ProcessId, remote.data(), remote_port)
+                    == IpExcludeReason::none) {
                 rec.verdict  = decision_verdict::proxied;
                 rec.reason   = decision_reason::none;
-                if (t) rec.group_id = t->group_id;
+                rec.group_id = any->entry.group_id;
+            } else if (!any || any->dns_only) {
+                rec.reason = any ? decision_reason::rule_protocol : decision_reason::not_proxied;
+            } else if (ipv6_block_ && ipv6_block_->load(std::memory_order_relaxed) &&
+                       ipv6_proxy_ && ipv6_proxy_->load(std::memory_order_relaxed)) {
+                rec.verdict  = decision_verdict::proxied;
+                rec.reason   = decision_reason::none;
+                rec.group_id = any->entry.group_id;
             } else if (ipv6_block_ && ipv6_block_->load(std::memory_order_relaxed)) {
                 rec.reason = decision_reason::ipv6_blocked;
             } else {
@@ -323,7 +350,7 @@ private:
 
         // A CONNECT on a port already proxied (from its BIND) carries nothing
         // new: per-destination excludes are evaluated per packet by the
-        // NETWORK workers. A port decided direct is re-evaluated, as before,
+        // NETWORK workers. A port decided direct (or dns_only) is re-evaluated,
         // so a rule enabled after the socket was bound still takes effect.
         const udp_family family = event_family(addr);
         if (is_connect && tracker_.is_active(family, src_port)) {
@@ -348,11 +375,36 @@ private:
         if (idx == INVALID_IDX) { decide_direct(src_port, addr, decision_reason::unknown_pid); return; }
         const auto& entry = tree_.at(idx);
 
-        // Check if this PID should be proxied for UDP protocol
+        // Check if this PID should be proxied for UDP protocol. Proxied
+        // processes whose rule is TCP-only still get a `dns_only` slot so
+        // port-53 DNS datagrams route through DnsResolver while all other UDP
+        // passes direct.
         if (!rules_.should_proxy_protocol(tree_, pid, "udp")) {
             const bool proxied_process = entry.alive && entry.is_proxied();
             if (proxied_process) {
-                decide_direct(src_port, addr, decision_reason::rule_protocol, &entry);
+                UdpTrackerEntry te{};
+                te.group_id  = entry.group_id;
+                te.pid       = pid;
+                te.policy_id = rules_.policy_id_for(tree_, pid);
+                tracker_.put_dns_only(family, src_port, te);
+                notify(src_port);
+
+                DecisionRecord rec;
+                rec.psn = entry.psn;
+                const auto origin = rules_.origin_of(entry);
+                rec.source    = origin.source;
+                rec.policy_id = origin.policy_id;
+                const uint32_t dest_ip = addr.Socket.RemoteAddr[0];
+                const auto dest_port = static_cast<uint16_t>(addr.Socket.RemotePort);
+                if (is_connect && dest_port == 53 && is_v4_dns_interceptable(dest_ip) &&
+                    rules_.dns_route_reason(tree_, pid, dest_ip, dest_port) == IpExcludeReason::none) {
+                    rec.verdict  = decision_verdict::proxied;
+                    rec.reason   = decision_reason::none;
+                    rec.group_id = entry.group_id;
+                } else {
+                    rec.reason = decision_reason::rule_protocol;
+                }
+                record_decision(rec, addr);
             } else if (rules_.child_excluded_origin(entry).policy_id != 0) {
                 decide_direct(src_port, addr, decision_reason::rule_exclude_child, &entry);
             } else {

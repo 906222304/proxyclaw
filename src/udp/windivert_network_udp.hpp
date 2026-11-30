@@ -28,7 +28,9 @@
 #include <windivert.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
+#include <span>
 #include <string>
 #include <vector>
 #include <thread>
@@ -36,6 +38,7 @@
 #include <cstring>
 #include "proxy/ipv6_egress.hpp"
 #include "core/decision_log.hpp"
+#include "core/dns_resolver.hpp"
 #include "core/log.hpp"
 #include "core/ip_family.hpp"
 
@@ -80,6 +83,7 @@ public:
         WinDivertSetParam(handle_, WINDIVERT_PARAM_QUEUE_LENGTH, 16384);
         WinDivertSetParam(handle_, WINDIVERT_PARAM_QUEUE_TIME, 2000);
         WinDivertSetParam(handle_, WINDIVERT_PARAM_QUEUE_SIZE, 16 * 1024 * 1024);
+        inject_open_.store(true, std::memory_order_release);
 
         PC_LOG_INFO("[WD-NET-UDP] Opened (filter: {})", filter);
         return true;
@@ -110,6 +114,7 @@ public:
             if (!WinDivertShutdown(handle_, WINDIVERT_SHUTDOWN_RECV)) {
                 PC_LOG_ERROR("[WD-NET-UDP] WinDivertShutdown failed: {}", GetLastError());
                 running_ = false;
+                inject_open_.store(false, std::memory_order_release);
                 for (auto& w : workers_) w.request_stop();
                 WinDivertClose(handle_);
                 handle_ = INVALID_HANDLE_VALUE;
@@ -129,6 +134,7 @@ public:
         if (closed_) return;
         closed_ = true;
         stop_workers();
+        inject_open_.store(false, std::memory_order_release);
         if (handle_ != INVALID_HANDLE_VALUE) {
             WinDivertClose(handle_);
             handle_ = INVALID_HANDLE_VALUE;
@@ -151,6 +157,11 @@ public:
     void set_ipv6_egress(ipv6_egress* egress) { ipv6_egress_ = egress; }
     uint64_t ipv6_blocked_count() const { return ipv6_blocked_.load(std::memory_order_relaxed); }
     uint64_t ipv6_proxied_count() const { return ipv6_proxied_.load(std::memory_order_relaxed); }
+
+    // Shared DNS resolver for per-process UDP:53 interception (v0.19 #1).
+    void set_dns_resolver(DnsResolver* resolver) {
+        dns_resolver_.store(resolver, std::memory_order_release);
+    }
 
     // Expose handle for reply injection from relay
     HANDLE handle() const { return handle_; }
@@ -186,9 +197,12 @@ private:
     bool closed_{false};
     bool workers_stopped_{false};
     std::atomic<bool> running_{false};
+    std::atomic<bool> inject_open_{false};
     std::vector<std::jthread> workers_;
 
     std::atomic<UdpOutboundSink*> sink_{nullptr};
+    std::atomic<DnsResolver*> dns_resolver_{nullptr};
+    std::atomic<uint16_t> dns_ip_id_{1};
     DecisionLog* decisions_{nullptr};
     const std::atomic<bool>* ipv6_block_{nullptr};
     const std::atomic<bool>* ipv6_proxy_{nullptr};
@@ -213,8 +227,196 @@ private:
     std::jthread watchdog_;
 
     void send_direct(const uint8_t* pkt, UINT len, const WINDIVERT_ADDRESS& addr) {
+        if (!inject_open_.load(std::memory_order_acquire) || handle_ == INVALID_HANDLE_VALUE) return;
         WinDivertSend(handle_, pkt, len, nullptr, &addr);
         pass_count_.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    void inject_dns_reply4(uint32_t src_addr_net, uint16_t src_port_net,
+                           uint32_t dst_addr_net, uint16_t dst_port_net,
+                           UINT32 ifidx, UINT32 subifidx,
+                           std::span<const uint8_t> payload) {
+        if (!inject_open_.load(std::memory_order_acquire) || handle_ == INVALID_HANDLE_VALUE) return;
+        if (payload.empty() || payload.size() > 0xFFFFu - 28u) return;
+
+        const size_t pkt_size = 20 + 8 + payload.size();
+        std::vector<uint8_t> pkt(pkt_size, 0);
+
+        auto* ip = reinterpret_cast<WINDIVERT_IPHDR*>(pkt.data());
+        ip->Version   = 4;
+        ip->HdrLength = 5;
+        ip->Length    = htons(static_cast<uint16_t>(pkt_size));
+        ip->Id        = htons(dns_ip_id_.fetch_add(1, std::memory_order_relaxed));
+        ip->TTL       = 64;
+        ip->Protocol  = 17; // UDP
+        ip->SrcAddr   = src_addr_net;
+        ip->DstAddr   = dst_addr_net;
+
+        auto* uh = reinterpret_cast<WINDIVERT_UDPHDR*>(pkt.data() + 20);
+        uh->SrcPort = src_port_net;
+        uh->DstPort = dst_port_net;
+        uh->Length  = htons(static_cast<uint16_t>(8 + payload.size()));
+
+        std::memcpy(pkt.data() + 28, payload.data(), payload.size());
+
+        WINDIVERT_ADDRESS wd_addr{};
+        wd_addr.Outbound = FALSE;
+        wd_addr.Network.IfIdx = ifidx;
+        wd_addr.Network.SubIfIdx = subifidx;
+
+        WinDivertHelperCalcChecksums(pkt.data(), static_cast<UINT>(pkt_size), &wd_addr, 0);
+        if (!WinDivertSend(handle_, pkt.data(), static_cast<UINT>(pkt_size), nullptr, &wd_addr)) {
+            PC_LOG_WARN("[WD-NET-UDP] DNS reply inject failed: {}", GetLastError());
+        }
+    }
+
+    void inject_dns_reply6(const std::array<uint8_t, 16>& src_addr6, uint16_t src_port_host,
+                           const std::array<uint8_t, 16>& dst_addr6, uint16_t dst_port_host,
+                           UINT32 ifidx, UINT32 subifidx,
+                           std::span<const uint8_t> payload) {
+        if (!inject_open_.load(std::memory_order_acquire) || handle_ == INVALID_HANDLE_VALUE) return;
+        if (payload.empty() || payload.size() > 0xFFFFu - 8u) return;
+
+        const size_t pkt_size = 40 + 8 + payload.size();
+        std::vector<uint8_t> pkt(pkt_size, 0);
+        const uint16_t plen = static_cast<uint16_t>(8 + payload.size());
+        pkt[0] = 0x60;                       // version 6
+        pkt[4] = static_cast<uint8_t>(plen >> 8);
+        pkt[5] = static_cast<uint8_t>(plen & 0xFF);
+        pkt[6] = 17;                         // next header: UDP
+        pkt[7] = 64;                         // hop limit
+        std::memcpy(pkt.data() + 8,  src_addr6.data(), 16);
+        std::memcpy(pkt.data() + 24, dst_addr6.data(), 16);
+
+        auto* uh = reinterpret_cast<WINDIVERT_UDPHDR*>(pkt.data() + 40);
+        uh->SrcPort = htons(src_port_host);
+        uh->DstPort = htons(dst_port_host);
+        uh->Length  = htons(plen);
+        std::memcpy(pkt.data() + 48, payload.data(), payload.size());
+
+        WINDIVERT_ADDRESS wd_addr{};
+        wd_addr.Outbound = FALSE;
+        wd_addr.IPv6 = TRUE;
+        wd_addr.Network.IfIdx = ifidx;
+        wd_addr.Network.SubIfIdx = subifidx;
+
+        WinDivertHelperCalcChecksums(pkt.data(), static_cast<UINT>(pkt_size), &wd_addr, 0);
+        if (!WinDivertSend(handle_, pkt.data(), static_cast<UINT>(pkt_size), nullptr, &wd_addr)) {
+            PC_LOG_WARN("[WD-NET-UDP] IPv6 DNS reply inject failed: {}", GetLastError());
+        }
+    }
+
+    void handle_dns_v4(DnsResolver* resolver, const UdpTrackerEntry& te,
+                       const uint8_t* pkt_buf, UINT pkt_len,
+                       const WINDIVERT_ADDRESS& addr,
+                       const WINDIVERT_IPHDR& ip, const WINDIVERT_UDPHDR& udp,
+                       const void* payload, UINT payload_len) {
+        if (!payload || payload_len < 12) {
+            send_direct(pkt_buf, pkt_len, addr);
+            return;
+        }
+        std::span<const uint8_t> query(static_cast<const uint8_t*>(payload), payload_len);
+        DnsResolveOptions opts;
+        opts.check_bypass = true;
+        opts.strip_aaaa_when_ipv6_blocked = true;
+        opts.for_udp = true;
+
+        const uint32_t orig_dst_net      = ip.DstAddr;
+        const uint32_t app_src_net       = ip.SrcAddr;
+        const uint16_t orig_dst_port_net = udp.DstPort;
+        const uint16_t app_src_port_net  = udp.SrcPort;
+        const UINT32   ifidx             = addr.Network.IfIdx;
+        const UINT32   subifidx          = addr.Network.SubIfIdx;
+
+        if (auto fast = resolver->try_resolve_fast(te.group_id, query, opts)) {
+            if (fast->action == DnsAction::bypass) {
+                send_direct(pkt_buf, pkt_len, addr);
+                return;
+            }
+            handoff_count_.fetch_add(1, std::memory_order_relaxed);
+            if (!fast->wire.empty()) {
+                inject_dns_reply4(orig_dst_net, orig_dst_port_net,
+                                  app_src_net, app_src_port_net,
+                                  ifidx, subifidx, fast->wire);
+            }
+            return;
+        }
+
+        handoff_count_.fetch_add(1, std::memory_order_relaxed);
+        std::vector<uint8_t> qvec(query.begin(), query.end());
+        std::vector<uint8_t> orig_pkt(pkt_buf, pkt_buf + pkt_len);
+        resolver->resolve_wire_async(
+            te.group_id, std::move(qvec), opts,
+            [this, orig_pkt = std::move(orig_pkt), addr,
+             orig_dst_net, orig_dst_port_net, app_src_net, app_src_port_net,
+             ifidx, subifidx](DnsResolveResult res) {
+                if (res.action == DnsAction::bypass) {
+                    send_direct(orig_pkt.data(), static_cast<UINT>(orig_pkt.size()), addr);
+                    return;
+                }
+                if (!res.wire.empty()) {
+                    inject_dns_reply4(orig_dst_net, orig_dst_port_net,
+                                      app_src_net, app_src_port_net,
+                                      ifidx, subifidx, res.wire);
+                }
+            },
+            /*skip_fast_path=*/true);
+    }
+
+    void handle_dns_v6(DnsResolver* resolver, const UdpTrackerEntry& te,
+                       const uint8_t* pkt_buf, UINT pkt_len,
+                       const WINDIVERT_ADDRESS& addr,
+                       const WINDIVERT_IPV6HDR& ip6,
+                       uint16_t src_port, uint16_t dest_port,
+                       const void* payload, UINT payload_len) {
+        if (!payload || payload_len < 12) {
+            send_direct(pkt_buf, pkt_len, addr);
+            return;
+        }
+        std::span<const uint8_t> query(static_cast<const uint8_t*>(payload), payload_len);
+        DnsResolveOptions opts;
+        opts.check_bypass = true;
+        opts.strip_aaaa_when_ipv6_blocked = true;
+        opts.for_udp = true;
+
+        std::array<uint8_t, 16> orig_dst6{};
+        std::array<uint8_t, 16> app_src6{};
+        std::memcpy(orig_dst6.data(), ip6.DstAddr, 16);
+        std::memcpy(app_src6.data(),  ip6.SrcAddr, 16);
+        const UINT32 ifidx    = addr.Network.IfIdx;
+        const UINT32 subifidx = addr.Network.SubIfIdx;
+
+        if (auto fast = resolver->try_resolve_fast(te.group_id, query, opts)) {
+            if (fast->action == DnsAction::bypass) {
+                send_direct(pkt_buf, pkt_len, addr);
+                return;
+            }
+            handoff_count_.fetch_add(1, std::memory_order_relaxed);
+            if (!fast->wire.empty()) {
+                inject_dns_reply6(orig_dst6, dest_port, app_src6, src_port,
+                                  ifidx, subifidx, fast->wire);
+            }
+            return;
+        }
+
+        handoff_count_.fetch_add(1, std::memory_order_relaxed);
+        std::vector<uint8_t> qvec(query.begin(), query.end());
+        std::vector<uint8_t> orig_pkt(pkt_buf, pkt_buf + pkt_len);
+        resolver->resolve_wire_async(
+            te.group_id, std::move(qvec), opts,
+            [this, orig_pkt = std::move(orig_pkt), addr,
+             orig_dst6, dest_port, app_src6, src_port,
+             ifidx, subifidx](DnsResolveResult res) {
+                if (res.action == DnsAction::bypass) {
+                    send_direct(orig_pkt.data(), static_cast<UINT>(orig_pkt.size()), addr);
+                    return;
+                }
+                if (!res.wire.empty()) {
+                    inject_dns_reply6(orig_dst6, dest_port, app_src6, src_port,
+                                      ifidx, subifidx, res.wire);
+                }
+            },
+            /*skip_fast_path=*/true);
     }
 
     // IP version nibble of a raw packet (parked bytes are a whole datagram).
@@ -283,21 +485,41 @@ private:
         }
     }
 
-    // An IPv6 datagram. Sent unchanged unless its port is proxied, the rule
-    // covers this destination (CIDRs and port) and the destination is not local-scope;
-    // then ipv6.mode decides: proxy hands it to the relay, block drops it.
+    // An IPv6 datagram. Port-53 DNS datagrams from any proxied or dns_only
+    // port route through DnsResolver (honouring explicit rule dst_filter).
+    // All other IPv6 datagrams follow ipv6.mode: proxy hands them to the
+    // relay, block drops them, direct passes.
     void handle_ipv6(PolicyReader& policies, const uint8_t* pkt_buf, UINT pkt_len,
                      const WINDIVERT_ADDRESS& addr, const WINDIVERT_IPV6HDR& ip6,
                      uint16_t src_port, uint16_t dest_port,
                      const void* payload, UINT payload_len) {
-        const auto tracked = tracker_.get(udp_family::v6, src_port);
-        if (!tracked || !ipv6_block_ || !ipv6_block_->load(std::memory_order_relaxed)) {
+        const auto tracked = tracker_.get_any_proxied(udp_family::v6, src_port);
+        if (!tracked) {
             send_direct(pkt_buf, pkt_len, addr);
             return;
         }
         uint8_t dst[16];
         std::memcpy(dst, ip6.DstAddr, sizeof(dst));   // network order
-        if (policies.evaluate_v6(tracked->policy_id, is_local_scope_ipv6(dst), dst, dest_port)
+
+        if (dest_port == 53 && is_v6_dns_interceptable(dst)) {
+            if (auto* resolver = dns_resolver_.load(std::memory_order_acquire)) {
+                if (policies.evaluate_v6_rule_only(tracked->entry.policy_id, dst, dest_port)
+                        == IpExcludeReason::none) {
+                    handle_dns_v6(resolver, tracked->entry, pkt_buf, pkt_len, addr, ip6,
+                                  src_port, dest_port, payload, payload_len);
+                    return;
+                }
+                send_direct(pkt_buf, pkt_len, addr);
+                return;
+            }
+        }
+
+        if (tracked->dns_only || !ipv6_block_ || !ipv6_block_->load(std::memory_order_relaxed)) {
+            send_direct(pkt_buf, pkt_len, addr);
+            return;
+        }
+        const auto& te = tracked->entry;
+        if (policies.evaluate_v6(te.policy_id, is_local_scope_ipv6(dst), dst, dest_port)
                 != IpExcludeReason::none) {
             send_direct(pkt_buf, pkt_len, addr);
             return;
@@ -306,7 +528,7 @@ private:
         // IPv6 (learned from its TCP CONNECTs / the probe): drop, so the
         // application falls back to IPv4.
         if (!ipv6_proxy_ || !ipv6_proxy_->load(std::memory_order_relaxed) ||
-            (ipv6_egress_ && ipv6_egress_->unavailable(tracked->group_id))) {
+            (ipv6_egress_ && ipv6_egress_->unavailable(te.group_id))) {
             ipv6_blocked_.fetch_add(1, std::memory_order_relaxed);
             return;
         }
@@ -316,8 +538,8 @@ private:
         std::memcpy(session.orig_dst_addr6.data(), dst, 16);
         session.orig_dst_port = htons(dest_port);
         session.app_src_port  = src_port;
-        session.pid           = tracked->pid;
-        session.group_id      = tracked->group_id;
+        session.pid           = te.pid;
+        session.group_id      = te.group_id;
         session.has_v6        = true;
         std::memcpy(session.app_src_addr6.data(), ip6.SrcAddr, 16);
         session.ifidx6        = addr.Network.IfIdx;
@@ -329,7 +551,7 @@ private:
 
         UdpOutbound out;
         out.app_port      = src_port;
-        out.group_id      = tracked->group_id;
+        out.group_id      = te.group_id;
         out.v6            = true;
         std::memcpy(out.dst_addr6.data(), dst, 16);
         out.dst_port_host = dest_port;
@@ -389,17 +611,35 @@ private:
             return;
         }
 
-        // Check if this port is tracked for UDP proxy
-        auto tracked = tracker_.get(udp_family::v4, src_port);
+        // Check if this port is tracked for UDP proxy (or dns_only for TCP-only rules)
+        auto tracked = tracker_.get_any_proxied(udp_family::v4, src_port);
         if (!tracked) {
             // Not tracked — passthrough
             send_direct(pkt_buf, pkt_len, addr);
             return;
         }
-        const auto& te = *tracked;
+        const auto& te = tracked->entry;
 
         const uint32_t dest_ip = ntohl(ip->DstAddr);
         const uint16_t dest_port = ntohs(udp->DstPort);
+        if (dest_port == 53 && is_v4_dns_interceptable(dest_ip)) {
+            if (auto* resolver = dns_resolver_.load(std::memory_order_acquire)) {
+                if (policies.evaluate_rule_only(te.policy_id, dest_ip, dest_port)
+                        == IpExcludeReason::none) {
+                    handle_dns_v4(resolver, te, pkt_buf, pkt_len, addr, *ip, *udp,
+                                  payload, payload_len);
+                    return;
+                }
+                send_direct(pkt_buf, pkt_len, addr);
+                return;
+            }
+        }
+
+        if (tracked->dns_only) {
+            send_direct(pkt_buf, pkt_len, addr);
+            return;
+        }
+
         const auto exclude_reason = policies.evaluate(te.policy_id, dest_ip, dest_port);
         if (exclude_reason != IpExcludeReason::none) {
             send_direct(pkt_buf, pkt_len, addr);

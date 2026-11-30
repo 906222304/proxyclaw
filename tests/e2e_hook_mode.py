@@ -33,13 +33,13 @@ import tempfile
 import time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from e2e_rule_policy import SYSTEM_CURL, Socks5Server, api_get  # noqa: E402
+from e2e_rule_policy import SYSTEM_CURL, UDP_ECHO_PORT, Socks5Server, api_get  # noqa: E402
 
 # `import asyncio` loads _overlapped, which fetches the ConnectEx pointer at
 # import -- before the injection the probe then waits for. The ConnectEx step
 # therefore checks that a pointer cached before the DLL arrived is hooked.
 PROBE = r"""
-import asyncio, ctypes, json, os, socket, subprocess, sys, time, urllib.request
+import asyncio, ctypes, json, os, socket, struct, subprocess, sys, time, urllib.request
 
 k32 = ctypes.windll.kernel32
 k32.GetModuleHandleW.restype = ctypes.c_void_p
@@ -88,12 +88,17 @@ def query_api_udp(local_port, token):
             }
     return None
 
-def dns_query(txid):
-    return (
-        txid.to_bytes(2, "big")
-        + b"\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00"
-        + b"\x07example\x03com\x00\x00\x01\x00\x01"
-    )
+def dns_query(txid, name="example.com", qtype=1):
+    q = txid.to_bytes(2, "big") + b"\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00"
+    for part in name.rstrip(".").split("."):
+        q += bytes([len(part)]) + part.encode("ascii")
+    return q + b"\x00" + qtype.to_bytes(2, "big") + b"\x00\x01"
+
+def echo_payload(txid):
+    return txid.to_bytes(2, "big") + b"pc-hook-udp"
+
+def echo_ok(data, txid):
+    return data.startswith(b"pc-echo:") and len(data) >= 10 and int.from_bytes(data[8:10], "big") == txid
 
 def http(host, port=80, check_api=False):
     s = socket.create_connection((host, port), timeout=10)
@@ -168,14 +173,10 @@ def udp_unconnected():
     s.settimeout(10)
     results = {}
     try:
-        for txid, resolver in [(0x1234, "1.1.1.1"), (0x5678, "8.8.8.8")]:
-            q = dns_query(txid)
-            s.sendto(q, (resolver, 53))
+        for txid, peer in [(0x1234, "1.1.1.1"), (0x5678, "8.8.8.8")]:
+            s.sendto(echo_payload(txid), (peer, 5354))
             data, src = s.recvfrom(1500)
-            results[resolver] = [
-                list(src[:2]),
-                len(data) >= 12 and int.from_bytes(data[:2], "big") == txid and (data[2] & 0x80) != 0,
-            ]
+            results[peer] = [list(src[:2]), echo_ok(data, txid)]
         if len(sys.argv) > 2:
             try:
                 out["api_udp"] = query_api_udp(s.getsockname()[1], sys.argv[2])
@@ -191,13 +192,12 @@ def udp_connected():
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     s.settimeout(10)
     try:
-        s.connect(("1.0.0.1", 53))
+        s.connect(("1.0.0.1", 5354))
         peer = list(s.getpeername()[:2])
         txid = 0x2468
-        s.send(dns_query(txid))
+        s.send(echo_payload(txid))
         data = s.recv(1500)
-        ok = len(data) >= 12 and int.from_bytes(data[:2], "big") == txid and (data[2] & 0x80) != 0
-        return [peer, ok]
+        return [peer, echo_ok(data, txid)]
     finally:
         s.close()
 
@@ -215,10 +215,9 @@ async def udp_proactor():
 
     transport, _ = await loop.create_datagram_endpoint(Proto, local_addr=("0.0.0.0", 0))
     try:
-        transport.sendto(dns_query(txid), ("1.1.1.1", 53))
+        transport.sendto(echo_payload(txid), ("1.1.1.1", 5354))
         addr, data = await asyncio.wait_for(fut, 10)
-        ok = len(data) >= 12 and int.from_bytes(data[:2], "big") == txid and (data[2] & 0x80) != 0
-        return [addr, ok]
+        return [addr, echo_ok(data, txid)]
     finally:
         transport.close()
 
@@ -233,6 +232,53 @@ def udp_excluded():
         s.close()
 
 step("udp_excluded", udp_excluded)
+
+def dns_lan():
+    # Per-process DNS via private LAN router IP (192.168.254.1:53):
+    # UDP A -> rewritten upstream, repeat -> cache hit, AAAA -> instant NODATA,
+    # TCP:53 -> served by shared DnsResolver.
+    res = {}
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.settimeout(10)
+    try:
+        s.sendto(dns_query(0x4101, "example.com", 1), ("192.168.254.1", 53))
+        d1, src1 = s.recvfrom(4096)
+        res["udp_a"] = [list(src1[:2]), int.from_bytes(d1[:2], "big") == 0x4101, d1[3] & 0x0F, int.from_bytes(d1[6:8], "big")]
+
+        s.sendto(dns_query(0x4102, "example.com", 1), ("192.168.254.1", 53))
+        d2, src2 = s.recvfrom(4096)
+        res["udp_cache"] = [list(src2[:2]), int.from_bytes(d2[:2], "big") == 0x4102, d2[3] & 0x0F, int.from_bytes(d2[6:8], "big")]
+
+        s.sendto(dns_query(0x4103, "example.com", 28), ("192.168.254.1", 53))
+        d3, src3 = s.recvfrom(4096)
+        res["udp_aaaa"] = [list(src3[:2]), int.from_bytes(d3[:2], "big") == 0x4103, d3[3] & 0x0F, int.from_bytes(d3[6:8], "big")]
+    finally:
+        s.close()
+
+    t = socket.create_connection(("192.168.254.1", 53), timeout=10)
+    t.settimeout(10)
+    try:
+        q = dns_query(0x4104, "one.one.one.one", 1)
+        t.sendall(struct.pack("!H", len(q)) + q)
+        hdr = b""
+        while len(hdr) < 2:
+            c = t.recv(2 - len(hdr))
+            if not c:
+                break
+            hdr += c
+        rlen = struct.unpack("!H", hdr)[0]
+        body = b""
+        while len(body) < rlen:
+            c = t.recv(rlen - len(body))
+            if not c:
+                break
+            body += c
+        res["tcp_a"] = [int.from_bytes(body[:2], "big") == 0x4104, body[3] & 0x0F, int.from_bytes(body[6:8], "big")]
+    finally:
+        t.close()
+    return res
+
+step("dns_lan", dns_lan)
 
 def child():
     r = subprocess.run([sys.argv[1], "-s", "-k", "-o", "NUL", "-w", "%{http_code}", "--noproxy", "*",
@@ -417,25 +463,40 @@ def main() -> int:
               bound_out)
         udp_unconn = out.get("udp_unconnected") or {}
         check("UDP unconnected multi-peer proxied with restored recvfrom",
-              udp_unconn == {"1.1.1.1": [["1.1.1.1", 53], True], "8.8.8.8": [["8.8.8.8", 53], True]}
-              and ("1.1.1.1", 53) in seen_udp and ("8.8.8.8", 53) in seen_udp,
+              udp_unconn == {"1.1.1.1": [["1.1.1.1", UDP_ECHO_PORT], True],
+                             "8.8.8.8": [["8.8.8.8", UDP_ECHO_PORT], True]}
+              and ("1.1.1.1", UDP_ECHO_PORT) in seen_udp and ("8.8.8.8", UDP_ECHO_PORT) in seen_udp,
               {"out": udp_unconn, "seen_udp": sorted(seen_udp)})
         api_udp = out.get("api_udp") or {}
         check("/api/udp shows original destination and PROXIED",
-              api_udp.get("remote_ip") in ("1.1.1.1", "8.8.8.8") and api_udp.get("remote_port") == 53
+              api_udp.get("remote_ip") in ("1.1.1.1", "8.8.8.8") and api_udp.get("remote_port") == UDP_ECHO_PORT
               and api_udp.get("proxy_status") == "PROXIED"
               and api_udp.get("decision_source") == "recorded"
               and api_udp.get("rule_id") == RULE["id"],
               api_udp)
         check("UDP connected proxied with original getpeername",
-              out.get("udp_connected") == [["1.0.0.1", 53], True] and ("1.0.0.1", 53) in seen_udp,
+              out.get("udp_connected") == [["1.0.0.1", UDP_ECHO_PORT], True]
+              and ("1.0.0.1", UDP_ECHO_PORT) in seen_udp,
               out.get("udp_connected"))
         check("UDP IOCP Proactor (WSASendTo/WSARecvFrom) proxied with restored addr",
-              out.get("udp_proactor") == [["1.1.1.1", 53], True] and ("1.1.1.1", 53) in seen_udp,
+              out.get("udp_proactor") == [["1.1.1.1", UDP_ECHO_PORT], True]
+              and ("1.1.1.1", UDP_ECHO_PORT) in seen_udp,
               out.get("udp_proactor"))
         check("UDP excluded port direct",
               out.get("udp_excluded") is True and ("1.1.1.1", 853) not in seen_udp,
               {"out": out.get("udp_excluded"), "seen_udp": sorted(seen_udp)})
+        dns_lan = out.get("dns_lan") or {}
+        check("Hook per-process LAN DNS (UDP:53, cache, AAAA NODATA, TCP:53)",
+              isinstance(dns_lan, dict)
+              and dns_lan.get("udp_a", [None, False, -1, 0])[:3] == [["192.168.254.1", 53], True, 0]
+              and dns_lan.get("udp_a", [None, False, -1, 0])[3] >= 1
+              and dns_lan.get("udp_cache", [None, False, -1, 0])[:3] == [["192.168.254.1", 53], True, 0]
+              and dns_lan.get("udp_cache", [None, False, -1, 0])[3] >= 1
+              and dns_lan.get("udp_aaaa") == [["192.168.254.1", 53], True, 0, 0]
+              and dns_lan.get("tcp_a", [False, -1, 0])[:2] == [True, 0]
+              and dns_lan.get("tcp_a", [False, -1, 0])[2] >= 1
+              and ("8.8.8.8", 53) in seen_udp,
+              {"dns_lan": dns_lan, "seen_udp": sorted(seen_udp)})
         child_out = out.get("child")
         check("child injected before its first connect",
               isinstance(child_out, list) and child_out[0] == 0 and ("1.1.1.1", 443) in seen,
@@ -474,16 +535,21 @@ def main() -> int:
               res.returncode == 0 and ("1.1.1.1", 80) not in set(socks.take()),
               f"rc={res.returncode} http={res.stdout}")
 
-        hook = api_get("/stats", token).get("interception", {}).get("hook", {})
+        stats_end = api_get("/stats", token)
+        hook = stats_end.get("interception", {}).get("hook", {})
+        dr = stats_end.get("dns_resolver") or {}
         skip_reasons = hook.get("skip_reasons") or {}
-        check("stats: injected, children, skip_reasons, and UDP counted",
+        check("stats: injected, children, skip_reasons, UDP, and dns_resolver counted",
               hook.get("injected", 0) >= 1 and hook.get("children_injected", 0) >= 1
               and hook.get("proxied", 0) >= 3
               and hook.get("udp_proxied", 0) >= 3
               and hook.get("udp_packets_up", 0) >= 3
               and hook.get("udp_packets_down", 0) >= 3
+              and dr.get("proxied_udp", 0) >= 1
+              and dr.get("cache_hits", 0) >= 1
+              and dr.get("blocked_aaaa", 0) >= 1
               and set(skip_reasons.keys()) == {"wow64", "restricted", "signed_only", "open_failed", "failed"},
-              hook)
+              {"hook": hook, "dns_resolver": dr})
     finally:
         proc.terminate()
         try:
@@ -492,9 +558,9 @@ def main() -> int:
             proc.kill()
         log = exe.parent / "proxyclaw.log"
         if failures and log.exists():
-            print("---- proxyclaw.log (HOOK / RELAY lines, last 80) ----")
+            print("---- proxyclaw.log (HOOK / RELAY / DNS lines, last 80) ----")
             lines = [l for l in log.read_text(encoding="utf-8", errors="replace").splitlines()
-                     if "HOOK" in l or "RELAY" in l or "SOCKS5" in l or "[E]" in l]
+                     if "HOOK" in l or "RELAY" in l or "SOCKS5" in l or "DNS" in l or "[E]" in l]
             print("\n".join(lines[-80:]))
         app.unlink(missing_ok=True)
         if not args.keep:

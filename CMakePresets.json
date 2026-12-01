@@ -4,13 +4,15 @@
     {
       "name": "release-deps-base",
       "hidden": true,
-      "description": "Pinned, checksum-verified dependencies from scripts/prepare_release_deps.py (same as CI).",
+      "description": "vcpkg.json manifest (header-only C++ libs) + SHA256-verified SDKs from scripts/prepare_release_deps.py (same as CI).",
       "architecture": "x64",
       "binaryDir": "${sourceDir}/build",
       "cacheVariables": {
-        "CMAKE_PREFIX_PATH": "${sourceDir}/build/release-deps/prefix",
+        "CMAKE_TOOLCHAIN_FILE": "$env{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake",
+        "VCPKG_TARGET_TRIPLET": "x64-windows-static",
         "WEBVIEW2_PATH": "${sourceDir}/build/release-deps/webview2",
         "PROXYCLAW_WINDIVERT_DIR": "${sourceDir}/build/release-deps/WinDivert-2.2.2-A/x64",
+        "PROXYCLAW_DETOURS_DIR": "${sourceDir}/build/release-deps/Detours-1dbd4ea281d73d478aa8d09a8b83fbd265f715f7",
         "PROXYCLAW_ENABLE_WEBVIEW2": "ON",
         "PROXYCLAW_PROJECTION_COALESCE": "ON",
         "BUILD_TESTING": "ON"
@@ -18,13 +20,13 @@
     },
     {
       "name": "windows",
-      "displayName": "Windows x64, Visual Studio 2022, pinned deps",
+      "displayName": "Windows x64, Visual Studio 2022, vcpkg manifest + pinned SDKs",
       "inherits": "release-deps-base",
       "generator": "Visual Studio 17 2022"
     },
     {
       "name": "windows-vs2026",
-      "displayName": "Windows x64, Visual Studio 2026, pinned deps (CI)",
+      "displayName": "Windows x64, Visual Studio 2026, vcpkg manifest + pinned SDKs (CI)",
       "inherits": "release-deps-base",
       "generator": "Visual Studio 18 2026",
       "cacheVariables": {
@@ -45,16 +47,8 @@
     },
     {
       "name": "windows-vcpkg",
-      "displayName": "Windows x64 with a classic-mode vcpkg (install quill 7.x, nlohmann-json, cpp-httplib, asio yourself)",
-      "generator": "Visual Studio 17 2022",
-      "architecture": "x64",
-      "binaryDir": "${sourceDir}/build",
-      "cacheVariables": {
-        "CMAKE_TOOLCHAIN_FILE": "$env{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake",
-        "VCPKG_TARGET_TRIPLET": "x64-windows",
-        "PROXYCLAW_ENABLE_WEBVIEW2": "ON",
-        "PROXYCLAW_PROJECTION_COALESCE": "ON"
-      }
+      "displayName": "Windows x64 with vcpkg manifest mode (VCPKG_ROOT + vcpkg.json)",
+      "inherits": "windows"
     }
   ],
   "buildPresets": [

@@ -27,6 +27,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -257,7 +258,8 @@ public:
         update_fallback(true);
     }
 
-    // Clean shutdown: stop worker thread and disarm transparent interception.
+    // Clean shutdown: stop worker thread, disarm transparent interception once,
+    // and release the callback so ~DnsManager() never invokes a destroyed owner.
     void stop() {
         sink_.store(nullptr);
         {
@@ -268,7 +270,12 @@ public:
         req_cv_.notify_one();
         if (worker_.joinable()) worker_.join();
         active_.store(false, std::memory_order_release);
-        notify_transparent(false, 0);
+        transparent_handler_t fn;
+        {
+            std::lock_guard lk(handler_mu_);
+            fn = std::exchange(transparent_handler_, {});
+        }
+        if (fn) fn(false, 0);
     }
 
 private:

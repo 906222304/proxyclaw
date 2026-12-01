@@ -281,11 +281,17 @@ void async_request_coalescing_and_stop_disarms() {
         CHECK(std::get<2>(rec.snapshot()) == 2);
 
         mgr.stop();
+        const int calls_after_stop = std::get<2>(rec.snapshot());
         CHECK(!std::get<0>(rec.snapshot()));
+        // Second stop() and destructor must never invoke the cleared handler
+        // (guards against ~DnsManager() touching already-destroyed app members).
+        mgr.stop();
+        CHECK(std::get<2>(rec.snapshot()) == calls_after_stop);
         // Requests after stop are ignored.
         mgr.request(enabled_cfg());
     }
     CHECK(!std::get<0>(rec.snapshot()));
+    CHECK(std::get<2>(rec.snapshot()) == 3);  // 2 applies + 1 stop disarm; 0 from ~DnsManager()
 }
 
 void upstream_host_publishes_to_tcp_dns_upstream() {

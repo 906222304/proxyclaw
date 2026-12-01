@@ -1,5 +1,84 @@
 # Changelog
 
+## v0.19.0 (2026-12-01)
+
+### Added
+
+- Shared SOCKS5 DNS resolver & dual-mode per-process port-53 interception (v0.19 #1, #36):
+  - Added a shared DNS resolution core (`src/core/dns_resolver.hpp`,
+    `src/core/dns_cache.hpp`, `src/core/dns_policy.hpp`, extended `dns_wire.hpp`)
+    supporting TTL-based caching, SOCKS5 UDP ASSOCIATE queries with automatic
+    SOCKS5 TCP fallback, RFC 1929 proxy authentication, built-in LAN bypass
+    suffixes (single-label, `.local`, `.lan`, `.home.arpa`, `.internal`,
+    `.localdomain`, `in-addr.arpa`, `ip6.arpa`), and user-configured
+    `dns.bypass_suffixes`.
+  - Always active in both WinDivert and Hook modes for every proxied process
+    (including TCP-only rules via the `dns_only` UDP slot): intercepts outbound
+    UDP:53 and TCP:53 (including LAN router DNS such as `192.168.x.1:53`,
+    excluding loopback/multicast) ahead of `default_exclude_cidrs` while still
+    honoring per-rule `dst_filter`, and forwards via the process's assigned
+    proxy group to `dns.upstream_host:53`.
+  - Fails closed (`SERVFAIL`) when the upstream proxy is unreachable to prevent
+    DNS leaks, immediately restoring direct DNS when ProxyClaw exits; returns
+    an empty `NOERROR` reply for non-bypass `AAAA` queries when
+    `ipv6.mode == "block"` to speed up IPv4 fallback.
+- Hook-mode per-process real-IP DNS resolution (v0.19 #2, #37):
+  - Extended `proxyclaw_hook64.dll` and `proxyclaw_hook32.dll` to intercept
+    `getaddrinfo`, `GetAddrInfoW`, `GetAddrInfoExW`, and `freeaddrinfo` /
+    `FreeAddrInfoW` / `FreeAddrInfoExW` / `FreeAddrInfoEx` in an isolated
+    Detours transaction with pointer deduplication for MSVC `/OPT:ICF`.
+  - Added a dedicated 16-thread named pipe `\\.\pipe\proxyclaw-hook-dns-v1`
+    with ABI-identical x86/x64 `dns_request` / `dns_reply` frames resolving
+    hostnames to real IPs through each process's proxy group and the shared
+    `DnsResolver` TTL cache without touching system NIC settings or unproxied
+    processes.
+  - Bypass suffixes stay on OS resolution, upstream outages fail closed to
+    prevent leaks, and host-offline or pipe errors fail open to OS resolution;
+    expanded `tests/e2e_hook_mode.py` and `tests/hook32_probe.cpp` for x64 and
+    WOW64 x86 verification.
+- Adapter-free transparent system DNS anti-pollution & UI/diagnostics controls
+  (v0.19 #3, #38):
+  - Replaced legacy `SetInterfaceDnsSettings` (`127.0.0.2`) adapter mutation
+    with WinDivert `system_dns` interception of Windows `svchost (Dnscache)`
+    UDP:53 (`DnsManager` queries the `Dnscache` PID via SCM; switch defaults to
+    **OFF**, leaving Windows network adapters completely untouched with zero
+    crash residue).
+  - Retained one-time startup recovery for legacy `dns_state.json` backups and
+    smooth migration from `dns.mode = "forwarder"` to `"transparent"`.
+  - Preserves `AAAA` for system-wide queries, bypasses built-in LAN, proxy
+    hostnames, and user `dns.bypass_suffixes` directly to local OS DNS, and
+    **automatically fails open** to local DNS when the default proxy is
+    unreachable (5 s fast-bypass cooldown with automatic recovery).
+  - Added Settings → Network → DNS controls for `dns.bypass_suffixes`, live /
+    fallback status badges, and `/api/stats.dns` counters (`cache_hits`,
+    `proxied`, `bypassed`, `fallback_count`) included in diagnostic ZIP exports.
+
+### Changed
+
+- Engineering maintenance cleanup (v0.19 #4, #39):
+  - Moved CMake-generated `version.ts` out of the source tree into
+    `build/generated/frontend/version.ts`, paired with
+    `frontend/src/version.fallback.ts` so `frontend/` lint, typecheck, unit
+    tests, and builds run cleanly without modifying tracked/untracked files
+    under `frontend/src/`.
+  - Consolidated Python script and E2E test dependencies into root
+    `pyproject.toml` (`[project.optional-dependencies]` / `[dependency-groups]`).
+  - Migrated C++ header-only dependencies (`quill`, `nlohmann-json`,
+    `cpp-httplib`, `asio`) to `vcpkg.json` manifest mode with pinned overrides,
+    while keeping SHA256-verified WinDivert, Detours, and WebView2 restoration
+    in `scripts/prepare_release_deps.py`.
+- Synchronized `docs/ARCHITECTURE.md`, `docs/TROUBLESHOOTING.md`, and
+  `docs/TROUBLESHOOTING.en.md` across v0.17–v0.19 (#40).
+
+### Fixed
+
+- Stabilized real-window WebView2 screenshot readiness in CI (`#40`): pushed an
+  immediate process-tree snapshot when `process_tree_manager` finishes initial
+  snapshot loading (`tree_ready_ = true`), added self-healing `ready`
+  re-posting in `frontend/src/App.tsx` while the tree is still empty, and made
+  `tests/ui_webview2_screenshots.py` wait for initial page load before reload
+  with richer timeout diagnostics.
+
 ## v0.18.1 (2026-11-27)
 
 ### Fixed

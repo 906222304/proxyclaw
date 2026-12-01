@@ -21,8 +21,8 @@
 - **Process trees**: once a rule matches, child processes follow, which suits multi-process apps like Chromium / Electron.
 - **Rules**: match by process name, path or command-line keywords, limited to TCP / UDP, CIDRs and ports; network activity shows the rule and reason behind every connection.
 - **Proxy groups and speed test**: multiple SOCKS5 back ends (with optional username/password auth), staged speed test that shows which step failed.
-- **Two interception modes**: the WinDivert driver (default), or hook injection (no driver; injects a 64- or 32-bit DLL into proxied processes for TCP and UDP, with skip reasons shown in the UI). Settings → Network → Interception, applies after a restart.
-- **Optional DNS proxy**, **UDP forwarding**, tray mode, silent autostart, light and dark themes.
+- **Two interception modes**: the WinDivert driver (default), or hook injection (no driver; injects a 64- or 32-bit DLL into proxied processes for TCP, UDP, and per-process DNS, with skip reasons shown in the UI). Settings → Network → Interception, applies after a restart.
+- **Adapter-free DNS anti-pollution**: automatic per-process port-53 DNS proxying in both modes (plus `getaddrinfo` real-IP resolution in Hook mode), with optional transparent system DNS in WinDivert mode (direct bypass suffixes & automatic fail-open, zero NIC changes); plus **UDP forwarding**, tray mode, silent autostart, light and dark themes.
 
 ## Quick start
 

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "proxyclaw-tools"
-version = "0.18.1"
+version = "0.19.0"
 description = "Build, packaging, verification, and E2E test scripts for ProxyClaw"
 readme = "README.md"
 requires-python = ">=3.12"

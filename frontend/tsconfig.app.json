@@ -16,6 +16,7 @@
     "noEmit": true,
     "baseUrl": ".",
     "paths": {
+      "@/version": ["./src/version.fallback.ts"],
       "@/*": ["./src/*"]
     },
 

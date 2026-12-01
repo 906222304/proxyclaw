@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "proxyclaw-tools"
+version = "0.18.1"
+description = "Build, packaging, verification, and E2E test scripts for ProxyClaw"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = []
+
+[project.optional-dependencies]
+e2e = [
+  "requests>=2.31,<3",
+]
+ui = [
+  "playwright>=1.45,<2",
+]
+dev = [
+  "requests>=2.31,<3",
+  "playwright>=1.45,<2",
+]
+
+[dependency-groups]
+e2e = [
+  "requests>=2.31,<3",
+]
+ui = [
+  "playwright>=1.45,<2",
+]
+dev = [
+  { include-group = "e2e" },
+  { include-group = "ui" },
+]
+
+[tool.setuptools]
+py-modules = []
+packages = []

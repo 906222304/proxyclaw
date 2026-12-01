@@ -1,0 +1,21 @@
+{
+  "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
+  "name": "proxyclaw",
+  "version-semver": "0.18.1",
+  "builtin-baseline": "f55552d71cb3f485036e64f01e208213ff09e906",
+  "dependencies": [
+    "quill",
+    "nlohmann-json",
+    {
+      "name": "cpp-httplib",
+      "default-features": false
+    },
+    "asio"
+  ],
+  "overrides": [
+    { "name": "quill", "version": "7.5.0" },
+    { "name": "nlohmann-json", "version": "3.12.0#2" },
+    { "name": "cpp-httplib", "version": "0.20.0#1" },
+    { "name": "asio", "version": "1.30.2" }
+  ]
+}

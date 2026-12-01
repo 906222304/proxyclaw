@@ -131,6 +131,13 @@ app::app(const cli_options& opts, HINSTANCE hinstance)
 
     hook_mode_requested_ = uses_hook(config_.get_v2().interception);
     ipv6_block_.store(ipv6_blocks(config_.get_v2().ipv6));
+    dns_mgr_.set_transparent_available(!hook_mode_requested_);
+    dns_mgr_.set_transparent_handler([this](bool enabled, uint32_t dnscache_pid) {
+        if (wd_socket_udp_) wd_socket_udp_->set_system_dns(enabled, dnscache_pid);
+        if (wd_network_udp_) {
+            wd_network_udp_->set_system_dns(enabled, enabled ? &dns_mgr_ : nullptr);
+        }
+    });
     if (hook_mode_requested_) {
         // Hook mode uses its own loopback relays; leave WinDivert acceptors
         // and driver layers unstarted. ipv6_proxy_ is enabled once hook::mode
@@ -201,6 +208,9 @@ app::app(const cli_options& opts, HINSTANCE hinstance)
         wd_socket_udp_->set_decision_log(decision_log_.get());
         wd_socket_udp_->set_ipv6_block(&ipv6_block_);
         wd_socket_udp_->set_ipv6_proxy(&ipv6_proxy_);
+        wd_socket_udp_->set_dnscache_refresh([]() {
+            return static_cast<DWORD>(system_dns::query_dnscache_pid());
+        });
         {
             const auto& up = config_.get_v2().udp_first_packet;
             const auto park_ms = up.enabled ? std::clamp(up.watchdog_ms, 5, 50) : 0;
@@ -294,10 +304,21 @@ void app::sync_groups() {
     const ConfigV2 cfg = cfg_store_.get();
     ProxyGroupMap                                     tcp;
     std::unordered_map<uint32_t, UdpProxyGroupConfig> udp;
+    std::vector<std::string> proxy_hosts;
+    auto maybe_add_proxy_host = [&](const std::string& raw) {
+        const std::string host = normalize_proxy_host(raw);
+        if (host.empty()) return;
+        asio::error_code ec;
+        asio::ip::make_address(host, ec);
+        if (ec) proxy_hosts.push_back(host);
+    };
+    maybe_add_proxy_host(cfg.default_proxy.host);
     for (const auto& g : cfg.proxy_groups) {
         tcp[g.id] = {g.host, g.port, g.user, g.password};
         udp[g.id] = {g.host, g.port, g.user, g.password};
+        maybe_add_proxy_host(g.host);
     }
+    dns_resolver_.set_bypass_hosts(proxy_hosts);
     // A changed proxy (or credentials) may well reach IPv6: forget what the old ones taught.
     if (tcp != last_groups_) {
         last_groups_ = tcp;
@@ -448,7 +469,6 @@ nlohmann::json app::traffic_stats() const {
         const auto udp_s5 = socks5_udp_mgr_.stats();
         const auto udp_rt = udp_session_table_.stats();
         const auto v6f = v6_flows_.snapshot();
-        const auto dns_s = dns_mgr_.forwarder_stats();
         nlohmann::json limits;
         limits["tcp_relays"] = {
             {"active",                 tcp.active},
@@ -507,16 +527,6 @@ nlohmann::json app::traffic_stats() const {
             v6_limits["gate_slots"] = wd_network_v6_->gate_slots();
         }
         limits["ipv6_flows"] = std::move(v6_limits);
-        limits["dns_forwarder"] = {
-            {"pending",             dns_s.pending},
-            {"max_pending",         dns_s.max_pending},
-            {"pending_peak",        dns_s.pending_peak},
-            {"tcp_active",          dns_s.tcp_active},
-            {"max_tcp",             dns_s.max_tcp},
-            {"tcp_peak",            dns_s.tcp_peak},
-            {"dropped_pending_cap", dns_s.dropped_pending_cap},
-            {"dropped_tcp_cap",     dns_s.dropped_tcp_cap},
-        };
         limits["dns_resolver"] = {
             {"cache_entries",       dns_res.cache_entries},
             {"cache_capacity",      dns_res.cache_capacity},
@@ -625,9 +635,10 @@ void app::wire_observers() {
             }
             if (gui_) gui_->set_close_to_tray(cfg.ui.close_to_tray);
             const auto ep = pick_proxy_endpoint(cfg);
-            dns_mgr_.request(cfg.dns, ep.host, ep.port, {ep.user, ep.password});
             dns_resolver_.set_bypass_suffixes(cfg.dns.bypass_suffixes);
             dns_resolver_.on_config_changed(/*clear_cache=*/true);
+            if (wd_network_udp_) wd_network_udp_->reset_system_dns_fallback();
+            dns_mgr_.request(cfg.dns, ep.host, ep.port, {ep.user, ep.password});
         });
 }
 
@@ -828,6 +839,13 @@ void app::start_traffic_layers() {
         PC_LOG_INFO("WinDivert UDP NETWORK layer started");
     }
 
+    const bool transparent_ok = udp_socket_ok && udp_network_ok;
+    dns_mgr_.set_transparent_available(transparent_ok);
+    if (!transparent_ok) {
+        const ConfigV2 cfg = cfg_store_.get();
+        if (cfg.dns.enabled) dns_mgr_.request(cfg.dns);
+    }
+
     {
         std::scoped_lock lk(engine_status_mu_);
         layers_.tcp_socket  = socket_ok;
@@ -896,7 +914,7 @@ void app::shutdown() noexcept {
     // A window move/resize may still be waiting in the debouncer.
     geometry_saver_.flush();
 
-    // DNS first — touches system-wide state visible to the user.
+    // Disarm transparent system DNS first.
     dns_mgr_.stop();
     step("dns stopped");
 
@@ -912,6 +930,7 @@ void app::shutdown() noexcept {
     step("socks5 udp sessions stopped");
     if (wd_network_udp_) {
         wd_network_udp_->set_sink(nullptr);
+        wd_network_udp_->set_system_dns(false, nullptr);
         wd_network_udp_->set_dns_resolver(nullptr);
     }
     if (udp_relay_)      udp_relay_->stop();

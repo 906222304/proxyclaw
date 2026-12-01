@@ -19,6 +19,7 @@
 #include <iphlpapi.h>
 #include <netioapi.h>
 #include <objbase.h>
+#include <winsvc.h>
 
 #include <nlohmann/json.hpp>
 
@@ -35,6 +36,7 @@
 #include "core/log.hpp"
 
 #pragma comment(lib, "iphlpapi.lib")
+#pragma comment(lib, "advapi32.lib")
 
 namespace clew::system_dns {
 
@@ -266,6 +268,35 @@ load_state(const std::filesystem::path& file) {
 inline void delete_state(const std::filesystem::path& file) {
     std::error_code ec;
     std::filesystem::remove(file, ec);
+}
+
+// Query the PID of the running Windows DNS Client service (svchost -k NetworkService -p).
+// Returns 0 if the service is not running or cannot be queried.
+inline uint32_t query_dnscache_pid() {
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!scm) {
+        PC_LOG_WARN("[SYS-DNS] OpenSCManagerW failed: {}", GetLastError());
+        return 0;
+    }
+    uint32_t pid = 0;
+    SC_HANDLE svc = OpenServiceW(scm, L"Dnscache", SERVICE_QUERY_STATUS);
+    if (svc) {
+        SERVICE_STATUS_PROCESS ssp{};
+        DWORD needed = 0;
+        if (QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO,
+                                 reinterpret_cast<LPBYTE>(&ssp), sizeof(ssp), &needed)) {
+            if (ssp.dwCurrentState == SERVICE_RUNNING) {
+                pid = static_cast<uint32_t>(ssp.dwProcessId);
+            }
+        } else {
+            PC_LOG_WARN("[SYS-DNS] QueryServiceStatusEx(Dnscache) failed: {}", GetLastError());
+        }
+        CloseServiceHandle(svc);
+    } else {
+        PC_LOG_WARN("[SYS-DNS] OpenServiceW(Dnscache) failed: {}", GetLastError());
+    }
+    CloseServiceHandle(scm);
+    return pid;
 }
 
 } // namespace clew::system_dns

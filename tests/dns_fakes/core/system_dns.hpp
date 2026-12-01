@@ -21,15 +21,17 @@ inline std::set<std::string> restore_failures;
 inline bool save_ok = true;
 inline int sets = 0;
 inline int restores = 0;
+inline uint32_t dnscache_pid = 4242;
 inline void reset() {
     interfaces = {{"eth", "Ethernet", true, {"192.168.50.1"}},
                   {"wifi", "Wi-Fi", false, {"10.1.2.1"}}};
     current.clear();
     for (const auto& st : interfaces) current[st.adapter_guid] = st.dns_servers;
     backup.reset(); set_failures.clear(); restore_failures.clear();
-    save_ok = true; sets = 0; restores = 0;
+    save_ok = true; sets = 0; restores = 0; dnscache_pid = 4242;
 }
 }
+inline uint32_t query_dnscache_pid() { return fake::dnscache_pid; }
 inline std::vector<InterfaceDnsState> enumerate_active_interfaces() {
     auto states = fake::interfaces;
     for (auto& st : states) st.dns_servers = fake::current.at(st.adapter_guid);

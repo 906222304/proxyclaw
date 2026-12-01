@@ -1,6 +1,7 @@
-// Compile the production manager against controlled network/Windows adapters.
+// Compile the production DnsManager against controlled Windows fakes.
 // These tests never open sockets or change the machine's DNS settings.
 #include "core/dns_manager.hpp"
+#include <atomic>
 #include <chrono>
 #include <iostream>
 #include <mutex>
@@ -9,166 +10,68 @@
 #include <utility>
 #include <vector>
 
-using clew::DnsManager;
 using clew::DnsConfig;
+using clew::DnsManager;
 namespace dns = clew::system_dns::fake;
-namespace fwd = clew::fake_forwarder;
 
-#define CHECK(expr) do { if (!(expr)) throw std::runtime_error(#expr); } while (false)
+#define CHECK(expr)                                                                                \
+    do {                                                                                           \
+        if (!(expr))                                                                               \
+            throw std::runtime_error(std::string("CHECK failed at line ") +                        \
+                                     std::to_string(__LINE__) + ": " #expr);                       \
+    } while (false)
 
-static void reset() { dns::reset(); fwd::reset(); }
-static DnsConfig enabled() { DnsConfig cfg; cfg.enabled = true; return cfg; }
-static void original_dns() {
-    CHECK(dns::current.at("eth") == std::vector<std::string>{"192.168.50.1"});
-    CHECK(dns::current.at("wifi") == std::vector<std::string>{"10.1.2.1"});
-}
-static void proxy_dns(const std::string& address = "127.0.0.2") {
-    CHECK(dns::current.at("eth") == std::vector<std::string>{address});
-    CHECK(dns::current.at("wifi") == std::vector<std::string>{address});
-}
+namespace {
 
-static void failed_start_does_not_change_dns() {
-    reset(); asio::io_context ioc; DnsManager mgr(ioc);
-    fwd::start_ok = false;
-    mgr.apply(enabled(), "127.0.0.1", 7890);
-    CHECK(dns::sets == 0); CHECK(!dns::backup); CHECK(fwd::active == 0);
-    original_dns();
-}
-static void same_config_retries_failed_start() {
-    reset(); asio::io_context ioc; DnsManager mgr(ioc);
-    fwd::start_ok = false; mgr.apply(enabled(), "127.0.0.1", 7890);
-    fwd::start_ok = true; mgr.apply(enabled(), "127.0.0.1", 7890);
-    CHECK(fwd::starts == 2); CHECK(fwd::active == 1); CHECK(dns::backup);
-    proxy_dns();
-}
-static void backup_failure_does_not_change_dns() {
-    reset(); asio::io_context ioc; DnsManager mgr(ioc);
-    dns::save_ok = false; mgr.apply(enabled(), "127.0.0.1", 7890);
-    CHECK(dns::sets == 0); CHECK(fwd::active == 0); original_dns();
-}
-static void partial_set_failure_rolls_back() {
-    reset(); asio::io_context ioc; DnsManager mgr(ioc);
-    dns::set_failures.insert("wifi");
-    mgr.apply(enabled(), "127.0.0.1", 7890);
-    original_dns(); CHECK(!dns::backup); CHECK(fwd::active == 0);
-    dns::set_failures.clear(); mgr.apply(enabled(), "127.0.0.1", 7890);
-    proxy_dns(); CHECK(fwd::active == 1);
-}
-static void failed_restart_restores_original_dns() {
-    reset(); asio::io_context ioc; DnsManager mgr(ioc);
-    mgr.apply(enabled(), "127.0.0.1", 7890);
-    auto cfg = enabled(); cfg.upstream_host = "1.1.1.1";
-    fwd::start_ok = false; mgr.apply(cfg, "127.0.0.1", 7890);
-    original_dns(); CHECK(!dns::backup); CHECK(fwd::active == 0);
-    fwd::start_ok = true; mgr.apply(cfg, "127.0.0.1", 7890);
-    proxy_dns(); CHECK(fwd::starts == 3);
-}
-static void failed_partial_rollback_keeps_listener() {
-    reset(); asio::io_context ioc; DnsManager mgr(ioc);
-    dns::set_failures.insert("wifi"); dns::restore_failures.insert("eth");
-    mgr.apply(enabled(), "127.0.0.1", 7890);
-    CHECK(fwd::active == 1); CHECK(dns::backup);
-    CHECK(dns::current.at("eth") == std::vector<std::string>{"127.0.0.2"});
-    dns::set_failures.clear(); dns::restore_failures.clear();
-    mgr.apply(enabled(), "127.0.0.1", 7890);
-    proxy_dns(); CHECK(fwd::starts == 2);
-}
-static void failed_restore_keeps_old_listener() {
-    reset(); asio::io_context ioc; DnsManager mgr(ioc);
-    mgr.apply(enabled(), "127.0.0.1", 7890);
-    dns::restore_failures.insert("eth");
-    auto cfg = enabled(); cfg.listen_host = "127.0.0.3";
-    mgr.apply(cfg, "127.0.0.1", 7890);
-    CHECK(fwd::active == 1); CHECK(fwd::starts == 1); CHECK(dns::backup);
-    CHECK(dns::current.at("eth") == std::vector<std::string>{"127.0.0.2"});
-    dns::restore_failures.clear(); mgr.apply(cfg, "127.0.0.1", 7890);
-    proxy_dns("127.0.0.3"); CHECK(fwd::starts == 2);
-}
-static void listener_change_preserves_original_backup() {
-    reset(); asio::io_context ioc; DnsManager mgr(ioc);
-    mgr.apply(enabled(), "127.0.0.1", 7890);
-    auto cfg = enabled(); cfg.listen_host = "127.0.0.3";
-    mgr.apply(cfg, "127.0.0.1", 7890);
-    proxy_dns("127.0.0.3"); CHECK(dns::backup);
-    CHECK(dns::backup->at(0).dns_servers == std::vector<std::string>{"192.168.50.1"});
-    mgr.stop(); original_dns(); CHECK(!dns::backup);
-}
-static void disable_failure_can_be_retried() {
-    reset(); asio::io_context ioc; DnsManager mgr(ioc);
-    mgr.apply(enabled(), "127.0.0.1", 7890);
-    dns::restore_failures.insert("eth"); mgr.apply(DnsConfig{}, "127.0.0.1", 7890);
-    CHECK(dns::backup); CHECK(fwd::active == 1);
-    dns::restore_failures.clear(); mgr.apply(DnsConfig{}, "127.0.0.1", 7890);
-    original_dns(); CHECK(!dns::backup); CHECK(fwd::active == 0);
-}
-static void shutdown_failure_keeps_recovery_file() {
-    reset(); asio::io_context ioc;
-    {
-        DnsManager mgr(ioc); mgr.apply(enabled(), "127.0.0.1", 7890);
-        dns::restore_failures.insert("eth"); mgr.stop();
-        CHECK(dns::backup); CHECK(fwd::active == 0);
-    }
-    CHECK(dns::backup);
-    dns::restore_failures.clear(); DnsManager next(ioc); next.recover_crash_state();
-    original_dns(); CHECK(!dns::backup);
-}
-static void reenable_after_failed_disable_reconfigures_all_interfaces() {
-    reset(); asio::io_context ioc; DnsManager mgr(ioc);
-    mgr.apply(enabled(), "127.0.0.1", 7890);
-    dns::restore_failures.insert("eth"); mgr.apply(DnsConfig{}, "127.0.0.1", 7890);
-    dns::restore_failures.clear(); mgr.apply(enabled(), "127.0.0.1", 7890);
-    proxy_dns(); CHECK(fwd::starts == 2);
-}
-static void crash_restore_failure_blocks_replacement_backup() {
-    reset(); asio::io_context ioc;
-    dns::backup = dns::interfaces;
-    dns::current["eth"] = {"127.0.0.2"}; dns::current["wifi"] = {"127.0.0.2"};
-    dns::restore_failures.insert("eth"); DnsManager mgr(ioc);
-    mgr.recover_crash_state(); CHECK(dns::backup);
-    CHECK(mgr.status().recovery == "failed");
-    mgr.apply(enabled(), "127.0.0.1", 7890);
-    CHECK(fwd::starts == 0);
-    CHECK(dns::backup->at(0).dns_servers == std::vector<std::string>{"192.168.50.1"});
-    dns::restore_failures.clear(); mgr.apply(enabled(), "127.0.0.1", 7890);
-    proxy_dns(); CHECK(fwd::starts == 1);
-
-    // Clean recovery marks recovery == "recovered".
-    reset();
-    dns::backup = dns::interfaces;
-    dns::current["eth"] = {"127.0.0.2"}; dns::current["wifi"] = {"127.0.0.2"};
-    DnsManager mgr2(ioc);
-    mgr2.recover_crash_state();
-    CHECK(!dns::backup);
-    CHECK(mgr2.status().recovery == "recovered");
-}
-static void unchanged_config_does_not_restart() {
-    reset(); asio::io_context ioc; DnsManager mgr(ioc);
-    mgr.apply(enabled(), "127.0.0.1", 7890); mgr.apply(enabled(), "127.0.0.1", 7890);
-    CHECK(fwd::starts == 1); CHECK(dns::sets == 2); proxy_dns();
-}
-static void no_interfaces_stops_listener() {
-    reset(); asio::io_context ioc; DnsManager mgr(ioc); dns::interfaces.clear();
-    mgr.apply(enabled(), "127.0.0.1", 7890);
-    CHECK(fwd::active == 0); CHECK(dns::sets == 0); CHECK(!dns::backup);
-}
-static void unsupported_mode_does_not_enable() {
-    reset(); asio::io_context ioc; DnsManager mgr(ioc);
-    auto cfg = enabled(); cfg.mode = "unknown"; mgr.apply(cfg, "127.0.0.1", 7890);
-    CHECK(fwd::starts == 0); CHECK(dns::sets == 0); original_dns();
-}
-
-// --- request(): background apply + status ---
 using namespace std::chrono_literals;
-struct recording_sink : clew::frontend_push_sink {
+
+struct TransparentRecorder {
+    std::mutex mu;
+    bool enabled = false;
+    uint32_t pid = 0;
+    int calls = 0;
+    int delay_ms = 0;
+
+    void on_toggle(bool en, uint32_t p) {
+        if (delay_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
+        std::lock_guard lk(mu);
+        enabled = en;
+        pid = p;
+        ++calls;
+    }
+
+    std::tuple<bool, uint32_t, int> snapshot() {
+        std::lock_guard lk(mu);
+        return {enabled, pid, calls};
+    }
+};
+
+struct RecordingSink : clew::frontend_push_sink {
     std::mutex mu;
     std::vector<std::string> events;
     void push(std::string_view event, std::string body) override {
         std::lock_guard lk(mu);
         events.push_back(std::string(event) + " " + body);
     }
-    std::vector<std::string> get() { std::lock_guard lk(mu); return events; }
+    std::vector<std::string> get() {
+        std::lock_guard lk(mu);
+        return events;
+    }
 };
-static clew::DnsStatus wait_state(DnsManager& mgr, const std::string& state) {
+
+DnsConfig enabled_cfg(std::string mode = "transparent") {
+    DnsConfig cfg;
+    cfg.enabled = true;
+    cfg.mode = std::move(mode);
+    return cfg;
+}
+
+void original_dns() {
+    CHECK(dns::current.at("eth") == std::vector<std::string>{"192.168.50.1"});
+    CHECK(dns::current.at("wifi") == std::vector<std::string>{"10.1.2.1"});
+}
+
+clew::DnsStatus wait_state(DnsManager& mgr, const std::string& state) {
     const auto deadline = std::chrono::steady_clock::now() + 5s;
     while (std::chrono::steady_clock::now() < deadline) {
         auto st = mgr.status();
@@ -177,105 +80,252 @@ static clew::DnsStatus wait_state(DnsManager& mgr, const std::string& state) {
     }
     throw std::runtime_error("status never became " + state + " (is " + mgr.status().state + ")");
 }
-static void request_returns_before_start_finishes() {
-    reset(); asio::io_context ioc; DnsManager mgr(ioc);
-    recording_sink sink; mgr.set_sink(&sink);
-    fwd::start_delay_ms = 300;
-    const auto t0 = std::chrono::steady_clock::now();
-    mgr.request(enabled(), "127.0.0.1", 7890);
-    CHECK(std::chrono::steady_clock::now() - t0 < 100ms);
-    CHECK(mgr.status().state == "starting");
-    auto st = wait_state(mgr, "running");
-    CHECK(!st.tcp_only); CHECK(st.listen == "127.0.0.2");
-    proxy_dns();
-    auto ev = sink.get();
-    CHECK(ev.size() == 2);
-    CHECK(ev[0].find("\"starting\"") != std::string::npos);
-    CHECK(ev[1].find("\"running\"") != std::string::npos);
-    mgr.stop(); original_dns();
-}
-static void request_reports_failure_reason() {
-    reset(); asio::io_context ioc; DnsManager mgr(ioc);
-    fwd::start_ok = false; mgr.request(enabled(), "127.0.0.1", 7890);
-    CHECK(wait_state(mgr, "failed").error == "proxy_unreachable");
-    fwd::start_ok = true; dns::save_ok = false; mgr.request(enabled(), "127.0.0.1", 7890);
-    CHECK(wait_state(mgr, "failed").error == "backup_failed");
-    dns::save_ok = true; dns::interfaces.clear(); mgr.request(enabled(), "127.0.0.1", 7890);
-    CHECK(wait_state(mgr, "failed").error == "no_interface");
+
+void enable_arms_transparent_without_touching_adapters() {
+    dns::reset();
+    asio::io_context ioc;
+    DnsManager mgr(ioc);
+    TransparentRecorder rec;
+    mgr.set_transparent_handler([&](bool en, uint32_t pid) { rec.on_toggle(en, pid); });
+
+    mgr.apply(enabled_cfg());
+    auto [en, pid, calls] = rec.snapshot();
+    CHECK(en);
+    CHECK(pid == 4242);
+    CHECK(calls == 1);
+    CHECK(dns::sets == 0);
+    CHECK(!dns::backup.has_value());
+    original_dns();
+
+    const auto st = mgr.status();
+    CHECK(st.state == "running");
+    CHECK(st.mode == "transparent");
+    CHECK(!st.fallback);
+    CHECK(st.dnscache_pid == 4242);
+    CHECK(st.error.empty());
+
+    const auto j = st.to_json();
+    CHECK(j.at("state") == "running");
+    CHECK(j.at("mode") == "transparent");
+    CHECK(j.at("fallback") == false);
+    CHECK(j.at("dnscache_pid") == 4242);
+
+    mgr.apply(DnsConfig{});
+    auto [en2, pid2, calls2] = rec.snapshot();
+    CHECK(!en2);
+    CHECK(pid2 == 0);
+    CHECK(calls2 == 2);
+    CHECK(mgr.status().state == "off");
+    CHECK(dns::sets == 0);
     original_dns();
 }
-static void request_reports_tcp_only_and_off() {
-    reset(); asio::io_context ioc; DnsManager mgr(ioc);
-    fwd::tcp_only = true; mgr.request(enabled(), "127.0.0.1", 7890);
-    CHECK(wait_state(mgr, "running").tcp_only);
-    mgr.request(DnsConfig{}, "127.0.0.1", 7890);
-    wait_state(mgr, "off"); original_dns(); CHECK(fwd::active == 0);
-}
-static void queued_requests_are_coalesced() {
-    reset(); asio::io_context ioc; DnsManager mgr(ioc);
-    fwd::start_delay_ms = 200;
-    mgr.request(enabled(), "127.0.0.1", 7890);
-    std::this_thread::sleep_for(50ms);  // first one is being applied
-    auto a = enabled(); a.upstream_host = "1.1.1.1"; mgr.request(a, "127.0.0.1", 7890);
-    auto b = enabled(); b.upstream_host = "9.9.9.9"; mgr.request(b, "127.0.0.1", 7890);
-    std::this_thread::sleep_for(50ms);
-    wait_state(mgr, "running");
-    std::this_thread::sleep_for(300ms);  // let any (wrongly) queued apply run
-    wait_state(mgr, "running");
-    CHECK(fwd::starts == 2);  // first + newest; the middle one was dropped
-}
-static void stop_waits_for_start_and_restores() {
-    reset(); asio::io_context ioc;
-    {
-        DnsManager mgr(ioc);
-        fwd::start_delay_ms = 200;
-        mgr.request(enabled(), "127.0.0.1", 7890);
-        std::this_thread::sleep_for(50ms);
-        mgr.stop();
-        CHECK(fwd::active == 0); original_dns(); CHECK(!dns::backup);
-        mgr.request(enabled(), "127.0.0.1", 7890);  // ignored after stop
-    }
-    CHECK(fwd::starts == 1);
-}
-static void proxy_credentials_change_restarts_forwarder() {
-    reset(); asio::io_context ioc; DnsManager mgr(ioc);
-    mgr.apply(enabled(), "127.0.0.1", 7890, {"alice", "pw1"});
-    CHECK(fwd::starts == 1 && fwd::last_creds.user == "alice" && fwd::last_creds.password == "pw1");
-    mgr.apply(enabled(), "127.0.0.1", 7890, {"alice", "pw1"});
-    CHECK(fwd::starts == 1);  // unchanged creds do not restart
-    mgr.apply(enabled(), "127.0.0.1", 7890, {"alice", "pw2"});
-    CHECK(fwd::starts == 2 && fwd::last_creds.password == "pw2");
+
+void legacy_forwarder_and_empty_mode_migrate_smoothly() {
+    dns::reset();
+    asio::io_context ioc;
+    DnsManager mgr(ioc);
+    TransparentRecorder rec;
+    mgr.set_transparent_handler([&](bool en, uint32_t pid) { rec.on_toggle(en, pid); });
+
+    mgr.apply(enabled_cfg("forwarder"));
+    CHECK(mgr.status().state == "running");
+    CHECK(mgr.status().mode == "transparent");
+    CHECK(dns::sets == 0);
+
+    mgr.apply(enabled_cfg(""));
+    CHECK(mgr.status().state == "running");
+    CHECK(mgr.status().mode == "transparent");
+    CHECK(dns::sets == 0);
 }
 
+void failure_reasons_report_cleanly_and_disarm() {
+    dns::reset();
+    asio::io_context ioc;
+    DnsManager mgr(ioc);
+    TransparentRecorder rec;
+    mgr.set_transparent_handler([&](bool en, uint32_t pid) { rec.on_toggle(en, pid); });
+
+    // Unsupported mode.
+    mgr.apply(enabled_cfg("unknown"));
+    CHECK(mgr.status().state == "failed");
+    CHECK(mgr.status().error == "mode_unsupported");
+    CHECK(!std::get<0>(rec.snapshot()));
+
+    // Hook mode / WinDivert unavailable.
+    mgr.set_transparent_available(false);
+    mgr.apply(enabled_cfg());
+    CHECK(mgr.status().state == "failed");
+    CHECK(mgr.status().error == "windivert_required");
+    CHECK(!std::get<0>(rec.snapshot()));
+
+    // Dnscache service missing / stopped.
+    mgr.set_transparent_available(true);
+    dns::dnscache_pid = 0;
+    mgr.apply(enabled_cfg());
+    CHECK(mgr.status().state == "failed");
+    CHECK(mgr.status().error == "dnscache_not_found");
+    CHECK(!std::get<0>(rec.snapshot()));
+
+    // Recovers cleanly once Dnscache PID is present.
+    dns::dnscache_pid = 7777;
+    mgr.apply(enabled_cfg());
+    CHECK(mgr.status().state == "running");
+    CHECK(mgr.status().dnscache_pid == 7777);
+    CHECK(std::get<0>(rec.snapshot()));
+    CHECK(std::get<1>(rec.snapshot()) == 7777);
+    CHECK(dns::sets == 0);
+}
+
+void observer_counters_and_fallback_transitions_push_only_on_state_change() {
+    dns::reset();
+    asio::io_context ioc;
+    DnsManager mgr(ioc);
+    RecordingSink sink;
+    mgr.set_sink(&sink);
+
+    mgr.apply(enabled_cfg());
+    CHECK(sink.get().size() == 1);  // off -> running
+
+    // Counter ticks alone must not spam frontend pushes.
+    mgr.on_system_dns_cache_hit();
+    mgr.on_system_dns_cache_hit();
+    mgr.on_system_dns_bypassed();
+    mgr.on_system_dns_proxied();
+    CHECK(sink.get().size() == 1);
+
+    // First fallback triggers a discrete transition push.
+    mgr.on_system_dns_fallback();
+    CHECK(mgr.status().fallback);
+    CHECK(sink.get().size() == 2);
+    CHECK(sink.get().back().find("\"fallback\":true") != std::string::npos);
+
+    // Repeated fallbacks increment counter without re-pushing.
+    mgr.on_system_dns_fallback();
+    mgr.on_system_dns_fallback();
+    CHECK(sink.get().size() == 2);
+
+    // Upstream recovery clears fallback and pushes once.
+    mgr.on_system_dns_proxied();
+    CHECK(!mgr.status().fallback);
+    CHECK(sink.get().size() == 3);
+    CHECK(sink.get().back().find("\"fallback\":false") != std::string::npos);
+
+    const auto st = mgr.status();
+    CHECK(st.cache_hits == 2);
+    CHECK(st.proxied == 2);
+    CHECK(st.bypassed == 1);
+    CHECK(st.fallback_count == 3);
+
+    const auto j = st.to_json();
+    CHECK(j.at("cache_hits") == 2);
+    CHECK(j.at("proxied") == 2);
+    CHECK(j.at("bypassed") == 1);
+    CHECK(j.at("fallback_count") == 3);
+}
+
+void legacy_crash_recovery_restores_adapters_and_does_not_block_transparent_mode() {
+    // Partial restore failure keeps dns_state.json and records recovery="failed",
+    // yet adapter-free transparent mode can still run safely without touching NICs.
+    dns::reset();
+    dns::backup = dns::interfaces;
+    dns::current["eth"] = {"127.0.0.2"};
+    dns::current["wifi"] = {"127.0.0.2"};
+    dns::restore_failures.insert("eth");
+
+    asio::io_context ioc;
+    DnsManager mgr(ioc);
+    mgr.recover_crash_state();
+    CHECK(dns::backup.has_value());
+    CHECK(mgr.status().recovery == "failed");
+    CHECK(dns::current.at("wifi") == std::vector<std::string>{"10.1.2.1"});
+    mgr.apply(enabled_cfg());
+    CHECK(mgr.status().state == "running");
+    CHECK(mgr.status().recovery == "failed");
+    CHECK(dns::sets == 0);
+
+    // Clean recovery removes dns_state.json and records recovery="recovered".
+    dns::reset();
+    dns::backup = dns::interfaces;
+    dns::current["eth"] = {"127.0.0.2"};
+    dns::current["wifi"] = {"127.0.0.2"};
+    DnsManager mgr2(ioc);
+    mgr2.recover_crash_state();
+    CHECK(!dns::backup.has_value());
+    CHECK(mgr2.status().recovery == "recovered");
+    original_dns();
+}
+
+void async_request_coalescing_and_stop_disarms() {
+    dns::reset();
+    asio::io_context ioc;
+    TransparentRecorder rec;
+    rec.delay_ms = 120;
+    {
+        DnsManager mgr(ioc);
+        mgr.set_transparent_handler([&](bool en, uint32_t pid) { rec.on_toggle(en, pid); });
+        const auto t0 = std::chrono::steady_clock::now();
+        mgr.request(enabled_cfg());
+        CHECK(std::chrono::steady_clock::now() - t0 < 80ms);
+
+        std::this_thread::sleep_for(30ms);
+        auto a = enabled_cfg();
+        a.upstream_host = "1.1.1.1";
+        mgr.request(a);
+        auto b = enabled_cfg();
+        b.upstream_host = "9.9.9.9";
+        mgr.request(b);
+
+        wait_state(mgr, "running");
+        std::this_thread::sleep_for(300ms);
+        // First apply + coalesced newest apply (middle one dropped).
+        CHECK(std::get<2>(rec.snapshot()) == 2);
+
+        mgr.stop();
+        CHECK(!std::get<0>(rec.snapshot()));
+        // Requests after stop are ignored.
+        mgr.request(enabled_cfg());
+    }
+    CHECK(!std::get<0>(rec.snapshot()));
+}
+
+void upstream_host_publishes_to_tcp_dns_upstream() {
+    dns::reset();
+    asio::io_context ioc;
+    DnsManager mgr(ioc);
+    auto cfg = enabled_cfg();
+    cfg.upstream_host = "1.1.1.1";
+    cfg.upstream_port = 5353;
+    mgr.apply(cfg);
+    const auto ep = clew::tcp_dns::current();
+    CHECK(ep.ip == 0x01010101u);
+    CHECK(ep.port == 5353);
+    CHECK(!ep.fallback);
+}
+
+} // namespace
+
 int main() {
-    const std::pair<const char*, void(*)()> cases[] = {
-        {"failed start leaves DNS unchanged", failed_start_does_not_change_dns},
-        {"same config retries failed start", same_config_retries_failed_start},
-        {"backup failure leaves DNS unchanged", backup_failure_does_not_change_dns},
-        {"partial set failure rolls back", partial_set_failure_rolls_back},
-        {"failed restart restores DNS", failed_restart_restores_original_dns},
-        {"failed rollback keeps listener", failed_partial_rollback_keeps_listener},
-        {"failed restore keeps old listener", failed_restore_keeps_old_listener},
-        {"listener change preserves original backup", listener_change_preserves_original_backup},
-        {"disable failure is retried", disable_failure_can_be_retried},
-        {"shutdown failure keeps recovery file", shutdown_failure_keeps_recovery_file},
-        {"re-enable after failed disable configures all interfaces", reenable_after_failed_disable_reconfigures_all_interfaces},
-        {"crash recovery failure blocks new backup", crash_restore_failure_blocks_replacement_backup},
-        {"unchanged config does not restart", unchanged_config_does_not_restart},
-        {"no interfaces stops listener", no_interfaces_stops_listener},
-        {"unsupported mode stays disabled", unsupported_mode_does_not_enable},
-        {"request returns before start finishes", request_returns_before_start_finishes},
-        {"request reports failure reason", request_reports_failure_reason},
-        {"request reports TCP-only and off", request_reports_tcp_only_and_off},
-        {"queued requests are coalesced", queued_requests_are_coalesced},
-        {"stop waits for start and restores", stop_waits_for_start_and_restores},
-        {"proxy credentials change restarts forwarder", proxy_credentials_change_restarts_forwarder},
+    const std::pair<const char*, void (*)()> cases[] = {
+        {"enable arms transparent without touching adapters",
+         enable_arms_transparent_without_touching_adapters},
+        {"legacy forwarder and empty mode migrate smoothly",
+         legacy_forwarder_and_empty_mode_migrate_smoothly},
+        {"failure reasons report cleanly and disarm", failure_reasons_report_cleanly_and_disarm},
+        {"observer counters and fallback push only on transitions",
+         observer_counters_and_fallback_transitions_push_only_on_state_change},
+        {"legacy crash recovery restores adapters and allows transparent mode",
+         legacy_crash_recovery_restores_adapters_and_does_not_block_transparent_mode},
+        {"async request coalescing and stop disarms", async_request_coalescing_and_stop_disarms},
+        {"upstream host publishes to tcp_dns upstream", upstream_host_publishes_to_tcp_dns_upstream},
     };
     int failures = 0;
     for (const auto& [name, test] : cases) {
-        try { test(); std::cout << "PASS " << name << '\n'; }
-        catch (const std::exception& e) {
-            ++failures; std::cerr << "FAIL " << name << ": " << e.what() << '\n';
+        try {
+            test();
+            std::cout << "PASS " << name << '\n';
+        } catch (const std::exception& e) {
+            ++failures;
+            std::cerr << "FAIL " << name << ": " << e.what() << '\n';
         }
     }
     return failures ? 1 : 0;

@@ -137,6 +137,17 @@ public:
     void set_ipv6_block(const std::atomic<bool>* block) { ipv6_block_ = block; }
     void set_ipv6_proxy(const std::atomic<bool>* proxy) { ipv6_proxy_ = proxy; }
 
+    // Transparent system DNS (v0.19 #3): track svchost (Dnscache) UDP sockets
+    // as `system_dns` so NETWORK workers intercept UDP:53 without modifying
+    // Windows NIC DNS settings.
+    void set_system_dns(bool enabled, DWORD dnscache_pid) {
+        dnscache_pid_.store(dnscache_pid, std::memory_order_release);
+        system_dns_enabled_.store(enabled && dnscache_pid != 0, std::memory_order_release);
+    }
+    void set_dnscache_refresh(std::function<DWORD()> fn) {
+        dnscache_refresh_ = std::move(fn);
+    }
+
 private:
     asio::io_context& ioc_;
     asio::strand<asio::io_context::executor_type>& strand_;
@@ -145,6 +156,7 @@ private:
     UdpPortTracker& tracker_;
     std::function<bool(DWORD)> resolve_unknown_pid_;
     std::function<void(uint16_t)> on_decided_;
+    std::function<DWORD()> dnscache_refresh_;
     DecisionLog* decisions_{nullptr};
     DWORD self_pid_{0};
 
@@ -163,6 +175,9 @@ private:
     std::atomic<uint64_t> ipv6_unmanaged_count_{0};
     const std::atomic<bool>* ipv6_block_{nullptr};
     const std::atomic<bool>* ipv6_proxy_{nullptr};
+    std::atomic<bool>  system_dns_enabled_{false};
+    std::atomic<DWORD> dnscache_pid_{0};
+    std::chrono::steady_clock::time_point next_dnscache_refresh_{};
 
     // ---- Asio IOCP async path ----
 
@@ -273,6 +288,26 @@ private:
         }
     }
 
+    bool is_system_dnscache(DWORD pid) {
+        if (!system_dns_enabled_.load(std::memory_order_acquire) || pid == 0 || pid == self_pid_) {
+            return false;
+        }
+        DWORD cached = dnscache_pid_.load(std::memory_order_acquire);
+        if (pid == cached) return true;
+        if (dnscache_refresh_) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= next_dnscache_refresh_) {
+                next_dnscache_refresh_ = now + std::chrono::seconds(30);
+                const DWORD fresh = dnscache_refresh_();
+                if (fresh != 0) {
+                    dnscache_pid_.store(fresh, std::memory_order_release);
+                    cached = fresh;
+                }
+            }
+        }
+        return pid == cached;
+    }
+
     void on_socket_event(const WINDIVERT_ADDRESS& addr) {
         // Accept both BIND and CONNECT for UDP
         if (addr.Event != WINDIVERT_EVENT_SOCKET_BIND &&
@@ -292,7 +327,7 @@ private:
         // socket bound on the IPv6 layer may still send IPv4. A proxied
         // port's IPv6 datagrams follow ipv6.mode per packet in the NETWORK
         // workers (proxy: relayed, block: dropped); port-53 DNS datagrams on
-        // any proxied or dns_only slot route through DnsResolver.
+        // any proxied, dns_only, or system_dns slot route through DnsResolver.
         if (addr.Event == WINDIVERT_EVENT_SOCKET_CONNECT &&
             is_unmanaged_ipv6(addr.IPv6 != 0, addr.Socket.RemoteAddr)) {
             ipv6_unmanaged_count_.fetch_add(1, std::memory_order_relaxed);
@@ -315,10 +350,22 @@ private:
                             te.policy_id = rules_.policy_id_for(tree_, addr.Socket.ProcessId);
                             tracker_.put_dns_only(udp_family::v6, port, te);
                             notify(port);
-                            any = UdpTrackedSlot{te, true};
+                            any = UdpTrackedSlot{te, true, false};
                         }
                     }
                 }
+                if (!any && is_system_dnscache(addr.Socket.ProcessId)) {
+                    UdpTrackerEntry te{};
+                    te.group_id  = 0;
+                    te.pid       = addr.Socket.ProcessId;
+                    te.policy_id = GLOBAL_ONLY_POLICY;
+                    tracker_.put_system_dns(udp_family::v6, port, te);
+                    notify(port);
+                    return;
+                }
+            }
+            if (any && any->system_dns) {
+                return;
             }
             if (any && remote_port == 53 && is_v6_dns_interceptable(remote.data()) &&
                 rules_.dns_route_reason_v6(tree_, addr.Socket.ProcessId, remote.data(), remote_port)
@@ -359,6 +406,17 @@ private:
         }
         if (pid == self_pid_) { decide_direct(src_port, addr, decision_reason::self); return; }
 
+        auto mark_system_dns_if_dnscache = [&]() -> bool {
+            if (!is_system_dnscache(pid)) return false;
+            UdpTrackerEntry te{};
+            te.group_id  = 0;
+            te.pid       = pid;
+            te.policy_id = GLOBAL_ONLY_POLICY;
+            tracker_.put_system_dns(family, src_port, te);
+            notify(src_port);
+            return true;
+        };
+
         // Resolve before the rule gate, not after: should_proxy_protocol looks
         // the PID up in the tree itself and answers false for anything it
         // doesn't know, so a process younger than the ETW ProcessStart latency
@@ -366,13 +424,18 @@ private:
         // for known PIDs too: it verifies the entry against the live PSN, so
         // a PID recycled before its ETW STOP arrived is re-resolved.
         if (resolve_unknown_pid_ && !resolve_unknown_pid_(pid)) {
+            if (mark_system_dns_if_dnscache()) return;
             decide_direct(src_port, addr, decision_reason::unknown_pid);
             return;
         }
 
         // Lookup group_id from flat_tree
         uint32_t idx = tree_.find_by_pid(pid);
-        if (idx == INVALID_IDX) { decide_direct(src_port, addr, decision_reason::unknown_pid); return; }
+        if (idx == INVALID_IDX) {
+            if (mark_system_dns_if_dnscache()) return;
+            decide_direct(src_port, addr, decision_reason::unknown_pid);
+            return;
+        }
         const auto& entry = tree_.at(idx);
 
         // Check if this PID should be proxied for UDP protocol. Proxied
@@ -405,6 +468,8 @@ private:
                     rec.reason = decision_reason::rule_protocol;
                 }
                 record_decision(rec, addr);
+            } else if (mark_system_dns_if_dnscache()) {
+                return;
             } else if (rules_.child_excluded_origin(entry).policy_id != 0) {
                 decide_direct(src_port, addr, decision_reason::rule_exclude_child, &entry);
             } else {

@@ -183,11 +183,31 @@ export interface ConnectionsResponse {
 /** DNS proxy state from /api/stats `dns` and the `dns_status` push. */
 export interface DnsStatus {
   state: 'off' | 'starting' | 'running' | 'stopping' | 'failed'
+  mode?: string
+  fallback?: boolean
   tcp_only?: boolean
   error?: string
   listen?: string
+  dnscache_pid?: number
   /** Set when startup found a crash-leftover DNS backup and attempted recovery. */
   recovery?: 'recovered' | 'failed'
+  /** Counters for WinDivert transparent system DNS (Dnscache). */
+  cache_hits?: number
+  proxied?: number
+  bypassed?: number
+  fallback_count?: number
+}
+
+export interface DnsResolverStats {
+  cache_entries: number
+  cache_capacity: number
+  cache_hits: number
+  proxied_udp: number
+  proxied_tcp: number
+  bypassed: number
+  blocked_aaaa: number
+  failed: number
+  tcp_fallbacks: number
 }
 
 export interface WinDivertLayers {
@@ -239,6 +259,7 @@ export interface Stats {
   process_count?: number
   config_version?: number
   dns?: DnsStatus
+  dns_resolver?: DnsResolverStats
   /** Interception actually running (config changes apply after a restart). */
   interception?: InterceptionStatus
   decisions?: DecisionLogStats

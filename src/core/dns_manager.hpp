@@ -1,75 +1,101 @@
 #pragma once
 
-// DnsManager: orchestrates DNS forwarder lifecycle + system DNS configuration.
+// DnsManager: orchestrates adapter-free transparent system DNS anti-pollution
+// (WinDivert interception of Windows Dnscache UDP:53) and one-time startup
+// crash recovery for legacy v0.18 `dns_state.json` backups.
 //
-// Responsibilities:
-// - Start/stop dns_forwarder based on config
-// - Save original system DNS to dns_state.json on enable
-// - Set system DNS to listen_host (default 127.0.0.2) on active interfaces
-// - Restore system DNS on disable or clean shutdown
-// - Recover from previous crash (dns_state.json exists at startup)
-//
-// Config changes go through request(): it returns at once and a dedicated
-// worker thread runs apply() (the UDP ASSOCIATE / TCP probe can take up to
-// ~13 s against a slow proxy). Requests that arrive while one is applied
-// are coalesced; only the newest is applied next. status() reports
-// off / starting / running / stopping / failed with a reason, and every
-// change is pushed to the frontend as `dns_status`.
+// Design (v0.19 #3):
+// - Never modifies Windows network adapter DNS settings (zero crash residue).
+// - Legacy `dns.mode = "forwarder"` migrates smoothly to `"transparent"`.
+// - Enabling/disabling toggles WinDivert Dnscache UDP:53 interception via
+//   `transparent_handler_`. Built-in LAN and user `dns.bypass_suffixes` bypass
+//   direct to local DNS; upstream proxy outage automatically fails open to
+//   local DNS and raises `fallback = true` until a subsequent upstream query
+//   succeeds (or config changes).
+// - Legacy `dns_state.json` left by a pre-v0.19 crash is still restored once
+//   at startup via `recover_crash_state()`.
 
 #define ASIO_STANDALONE
 #include <asio.hpp>
 
 #include <atomic>
 #include <condition_variable>
+#include <cstdint>
 #include <filesystem>
 #include <functional>
-#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include <nlohmann/json.hpp>
 
 #include "config/types.hpp"
-#include "core/dns_forwarder.hpp"
-#include "core/system_dns.hpp"
 #include "core/log.hpp"
+#include "core/system_dns.hpp"
+#include "core/system_dns_observer.hpp"
 #include "proxy/socks5_credentials.hpp"
 #include "proxy/tcp_dns_upstream.hpp"
 #include "transport/frontend_push_sink.hpp"
 
 namespace clew {
 
-// state: "off" | "starting" | "running" | "stopping" | "failed".
-// error (failed only): "proxy_unreachable" (neither UDP ASSOCIATE nor a TCP
-// CONNECT to the upstream worked), "no_interface", "backup_failed",
-// "set_failed", "restore_failed", "mode_unsupported".
+// state: "off" | "running" | "failed".
+// mode:  "transparent" (adapter-free WinDivert Dnscache interception).
+// fallback: true while upstream proxy is unreachable and queries fail open to local DNS.
+// error (failed only): "windivert_required" | "dnscache_not_found" | "mode_unsupported".
 // recovery: "" (no prior crash file) | "recovered" | "failed".
 struct DnsStatus {
     std::string state = "off";
-    bool tcp_only = false;
+    std::string mode = "transparent";
+    bool        fallback = false;
+    bool        tcp_only = false;
     std::string error;
-    std::string listen;
     std::string recovery;
+    uint32_t    dnscache_pid = 0;
+
+    uint64_t    cache_hits = 0;
+    uint64_t    proxied = 0;
+    uint64_t    bypassed = 0;
+    uint64_t    fallback_count = 0;
 
     nlohmann::json to_json() const {
-        nlohmann::json j{{"state", state}, {"tcp_only", tcp_only}};
+        nlohmann::json j{
+            {"state", state},
+            {"mode", mode},
+            {"fallback", fallback},
+            {"tcp_only", tcp_only},
+            {"cache_hits", cache_hits},
+            {"proxied", proxied},
+            {"bypassed", bypassed},
+            {"fallback_count", fallback_count},
+        };
+        if (dnscache_pid != 0) j["dnscache_pid"] = dnscache_pid;
         if (!error.empty()) j["error"] = error;
-        if (!listen.empty()) j["listen"] = listen;
         if (!recovery.empty()) j["recovery"] = recovery;
         return j;
     }
+
+    // Discrete state comparison (used to avoid spamming frontend pushes on every counter tick).
+    bool same_discrete_state(const DnsStatus& o) const {
+        return state == o.state && mode == o.mode && fallback == o.fallback &&
+               tcp_only == o.tcp_only && error == o.error && recovery == o.recovery &&
+               dnscache_pid == o.dnscache_pid;
+    }
+
     bool operator==(const DnsStatus&) const = default;
 };
 
-class DnsManager {
+class DnsManager : public SystemDnsObserver {
 public:
-    explicit DnsManager(asio::io_context& ioc,
-                        std::filesystem::path state_file = "dns_state.json")
-        : ioc_(ioc), state_file_(std::move(state_file)) {}
+    using transparent_handler_t = std::function<void(bool enabled, uint32_t dnscache_pid)>;
 
-    ~DnsManager() noexcept {
+    explicit DnsManager(asio::io_context& /*ioc*/,
+                        std::filesystem::path state_file = "dns_state.json")
+        : state_file_(std::move(state_file)) {}
+
+    ~DnsManager() noexcept override {
         try { stop(); }
         catch (const std::exception& e) {
             PC_LOG_ERROR("[DNS-MGR] destructor caught: {}", e.what());
@@ -81,17 +107,27 @@ public:
     DnsManager(const DnsManager&) = delete;
     DnsManager& operator=(const DnsManager&) = delete;
 
-    // Called once at startup before applying config: if a state file exists,
-    // it means the previous session crashed while system DNS was modified.
-    // Keep the backup if any interface cannot be restored yet.
+    // Configure whether WinDivert UDP transparent interception is active in this
+    // session (true in WinDivert mode when UDP layers opened, false in Hook mode).
+    void set_transparent_available(bool available) {
+        transparent_available_.store(available, std::memory_order_release);
+    }
+
+    // Callback invoked on enable/disable to arm or disarm WinDivert Dnscache tracking.
+    void set_transparent_handler(transparent_handler_t fn) {
+        std::lock_guard lk(handler_mu_);
+        transparent_handler_ = std::move(fn);
+    }
+
+    // Called once at startup before applying config: if a legacy v0.18
+    // `dns_state.json` exists, restore those adapters and remove the file.
     void recover_crash_state() {
         auto states = system_dns::load_state(state_file_);
         if (!states) return;
-        PC_LOG_INFO("[DNS-MGR] Found dns_state.json from previous session, restoring...");
+        PC_LOG_INFO("[DNS-MGR] Found legacy dns_state.json from previous session, restoring...");
         saved_states_ = std::move(*states);
-        system_dns_modified_ = !saved_states_.empty();
-        restore_system_dns();
-        const std::string outcome = system_dns_modified_ ? "failed" : "recovered";
+        const bool all_restored = restore_legacy_system_dns();
+        const std::string outcome = all_restored ? "recovered" : "failed";
         {
             std::lock_guard lk(status_mu_);
             recovery_ = outcome;
@@ -99,48 +135,36 @@ public:
         }
     }
 
-    // Non-blocking apply: hand the config to the worker and return. Called
-    // from the config observer (API thread) and at startup.
-    void request(const DnsConfig& cfg, const std::string& proxy_host, uint16_t proxy_port,
+    // Non-blocking apply: publish upstream immediately and hand toggle to worker.
+    void request(const DnsConfig& cfg,
+                 const std::string& proxy_host = {}, uint16_t proxy_port = 0,
                  socks5_credentials proxy_creds = {}) {
-        // Cheap and lock-free for readers; TCP :53 must follow the config at once.
+        (void)proxy_host;
+        (void)proxy_port;
+        (void)proxy_creds;
         publish_tcp_dns_upstream(cfg);
-        const bool want = cfg.enabled && cfg.mode == "forwarder";
         {
             std::lock_guard lk(req_mu_);
             if (stopping_) return;
-        }
-        // Show progress before the worker can pick the request up, so its
-        // final state is never overwritten by this one.
-        auto st = status();
-        if (want && st.state != "running") {
-            set_status(DnsStatus{"starting", false, {}, cfg.listen_host, st.recovery});
-        } else if (!want && (st.state == "running" || st.state == "starting")) {
-            st.state = "stopping";
-            set_status(std::move(st));
-        }
-        {
-            std::lock_guard lk(req_mu_);
-            if (stopping_) return;
-            pending_ = request_t{cfg, proxy_host, proxy_port, std::move(proxy_creds)};
-            if (!worker_.joinable())
+            pending_ = cfg;
+            if (!worker_.joinable()) {
                 worker_ = std::thread([this] { worker_loop(); });
+            }
         }
         req_cv_.notify_one();
     }
 
     DnsStatus status() const {
-        std::lock_guard lk(status_mu_);
-        return status_;
-    }
-
-    DnsForwarderStats forwarder_stats() const {
-        std::shared_ptr<dns_forwarder> fwd;
+        DnsStatus snap;
         {
-            std::lock_guard lk(forwarder_mu_);
-            fwd = forwarder_;
+            std::lock_guard lk(status_mu_);
+            snap = status_;
         }
-        return fwd ? fwd->stats() : DnsForwarderStats{};
+        snap.cache_hits     = cache_hits_.load(std::memory_order_relaxed);
+        snap.proxied        = proxied_.load(std::memory_order_relaxed);
+        snap.bypassed       = bypassed_.load(std::memory_order_relaxed);
+        snap.fallback_count = fallback_count_.load(std::memory_order_relaxed);
+        return snap;
     }
 
     // Push target for `dns_status` (the WebView2 host). Any thread.
@@ -149,77 +173,91 @@ public:
         if (auto* sink = sink_.load()) sink->push("dns_status", status().to_json().dump());
     }
 
-    // Apply new config synchronously (worker thread, or tests). Handles diff against current state:
-    //   off → on:  start forwarder + set system DNS
-    //   on → off:  stop forwarder + restore system DNS
-    //   both on:   if upstream/listen changed → restore DNS, then restart
+    // Apply config synchronously (worker thread, or unit tests).
+    // Never mutates Windows NIC DNS settings.
     void apply(const DnsConfig& cfg,
-               const std::string& proxy_host, uint16_t proxy_port,
+               const std::string& proxy_host = {}, uint16_t proxy_port = 0,
                const socks5_credentials& proxy_creds = {}) {
-        const bool want_enabled = cfg.enabled && cfg.mode == "forwarder";
+        (void)proxy_host;
+        (void)proxy_port;
+        (void)proxy_creds;
+        publish_tcp_dns_upstream(cfg);
 
-        if (cfg.enabled && cfg.mode != "forwarder") {
-            PC_LOG_WARN("[DNS-MGR] DNS mode '{}' not yet implemented (forwarder only)", cfg.mode);
-        }
-
-        if (!want_enabled) {
-            // Keep the listener alive if an interface still points at it.
-            if (!restore_system_dns()) {
-                current_cfg_.enabled = false;
-                fail("restore_failed", cfg);
-                return;
-            }
-            stop_forwarder();
-            current_cfg_ = cfg;
-            current_cfg_.enabled = false;
-            if (cfg.enabled) fail("mode_unsupported", cfg);
-            else set_status(DnsStatus{});
+        if (!cfg.enabled) {
+            notify_transparent(false, 0);
+            active_.store(false, std::memory_order_release);
+            DnsStatus off;
+            off.state = "off";
+            off.mode = "transparent";
+            set_status(std::move(off));
             return;
         }
 
-        // both on — check what changed
-        const bool fwd_target_changed =
-            current_cfg_.upstream_host != cfg.upstream_host ||
-            current_cfg_.upstream_port != cfg.upstream_port ||
-            current_cfg_.listen_host != cfg.listen_host ||
-            current_cfg_.listen_port != cfg.listen_port ||
-            current_proxy_host_ != proxy_host ||
-            current_proxy_port_ != proxy_port ||
-            current_proxy_creds_ != proxy_creds;
-
-        if (forwarder_ && current_cfg_.enabled && !fwd_target_changed) {
-            current_cfg_ = cfg;
-            set_running();
+        const bool mode_ok = cfg.mode.empty() ||
+                             cfg.mode == "transparent" ||
+                             cfg.mode == "forwarder";
+        if (!mode_ok) {
+            PC_LOG_WARN("[DNS-MGR] Unsupported DNS mode '{}'", cfg.mode);
+            notify_transparent(false, 0);
+            active_.store(false, std::memory_order_release);
+            fail("mode_unsupported");
             return;
         }
 
-        set_status(DnsStatus{"starting", false, {}, cfg.listen_host});
-        // Restore first, so a failed restart cannot strand system DNS on a
-        // dead listener or capture the old loopback address as the backup.
-        if (!restore_system_dns()) {
-            current_cfg_.enabled = false;
-            fail("restore_failed", cfg);
+        if (cfg.mode == "forwarder") {
+            PC_LOG_INFO("[DNS-MGR] Migrating legacy dns.mode='forwarder' to adapter-free 'transparent'");
+        }
+
+        if (!transparent_available_.load(std::memory_order_acquire)) {
+            PC_LOG_INFO("[DNS-MGR] Transparent system DNS requires WinDivert mode");
+            notify_transparent(false, 0);
+            active_.store(false, std::memory_order_release);
+            fail("windivert_required");
             return;
         }
-        stop_forwarder();
-        current_cfg_ = cfg;
-        current_cfg_.enabled = false;
-        if (!start_forwarder(cfg, proxy_host, proxy_port, proxy_creds)) {
-            fail("proxy_unreachable", cfg);
+
+        const uint32_t pid = system_dns::query_dnscache_pid();
+        if (pid == 0) {
+            PC_LOG_WARN("[DNS-MGR] Windows Dnscache service PID not found; cannot enable transparent system DNS");
+            notify_transparent(false, 0);
+            active_.store(false, std::memory_order_release);
+            fail("dnscache_not_found");
             return;
         }
-        if (const char* why = set_system_dns(cfg.listen_host)) {
-            if (restore_system_dns()) stop_forwarder();
-            fail(why, cfg);
-            return;
-        }
-        current_cfg_.enabled = true;
-        set_running();
+
+        notify_transparent(true, pid);
+        active_.store(true, std::memory_order_release);
+
+        DnsStatus running;
+        running.state = "running";
+        running.mode = "transparent";
+        running.fallback = false;
+        running.dnscache_pid = pid;
+        set_status(std::move(running));
+        PC_LOG_INFO("[DNS-MGR] Transparent system DNS active (Dnscache PID={}, upstream={}:{}, adapter untouched)",
+                    pid, cfg.upstream_host, cfg.upstream_port);
     }
 
-    // Clean shutdown: finish the request in progress (bounded by the SOCKS5
-    // timeouts), drop the queued one, then restore system DNS, retaining the
-    // backup on failure.
+    // SystemDnsObserver: invoked on WinDivert / Asio worker threads.
+    void on_system_dns_cache_hit() override {
+        cache_hits_.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    void on_system_dns_proxied() override {
+        proxied_.fetch_add(1, std::memory_order_relaxed);
+        update_fallback(false);
+    }
+
+    void on_system_dns_bypassed() override {
+        bypassed_.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    void on_system_dns_fallback() override {
+        fallback_count_.fetch_add(1, std::memory_order_relaxed);
+        update_fallback(true);
+    }
+
+    // Clean shutdown: stop worker thread and disarm transparent interception.
     void stop() {
         sink_.store(nullptr);
         {
@@ -229,36 +267,63 @@ public:
         }
         req_cv_.notify_one();
         if (worker_.joinable()) worker_.join();
-        if (system_dns_modified_) {
-            restore_system_dns();
-        }
-        stop_forwarder();
+        active_.store(false, std::memory_order_release);
+        notify_transparent(false, 0);
     }
 
 private:
-    struct request_t {
-        DnsConfig cfg;
-        std::string proxy_host;
-        uint16_t proxy_port;
-        socks5_credentials proxy_creds;
-    };
-
     void worker_loop() {
         for (;;) {
-            request_t r;
+            DnsConfig cfg;
             {
                 std::unique_lock lk(req_mu_);
                 req_cv_.wait(lk, [this] { return stopping_ || pending_.has_value(); });
                 if (stopping_) return;
-                r = std::move(*pending_);
+                cfg = std::move(*pending_);
                 pending_.reset();
             }
             try {
-                apply(r.cfg, r.proxy_host, r.proxy_port, r.proxy_creds);
+                apply(cfg);
             } catch (const std::exception& e) {
                 PC_LOG_ERROR("[DNS-MGR] apply failed: {}", e.what());
-                fail("proxy_unreachable", r.cfg);
+                notify_transparent(false, 0);
+                active_.store(false, std::memory_order_release);
+                fail("dnscache_not_found");
             }
+        }
+    }
+
+    void notify_transparent(bool enabled, uint32_t dnscache_pid) {
+        transparent_handler_t fn;
+        {
+            std::lock_guard lk(handler_mu_);
+            fn = transparent_handler_;
+        }
+        if (fn) fn(enabled, dnscache_pid);
+    }
+
+    void update_fallback(bool in_fallback) {
+        if (!active_.load(std::memory_order_acquire)) return;
+        DnsStatus pushed;
+        bool changed = false;
+        {
+            std::lock_guard lk(status_mu_);
+            if (status_.state != "running" || status_.fallback == in_fallback) return;
+            status_.fallback = in_fallback;
+            pushed = status_;
+            changed = true;
+        }
+        if (changed) {
+            if (in_fallback) {
+                PC_LOG_WARN("[DNS-MGR] Upstream proxy unreachable; system DNS failing open to local DNS");
+            } else {
+                PC_LOG_INFO("[DNS-MGR] Upstream proxy recovered; system DNS back to proxied resolution");
+            }
+            pushed.cache_hits     = cache_hits_.load(std::memory_order_relaxed);
+            pushed.proxied        = proxied_.load(std::memory_order_relaxed);
+            pushed.bypassed       = bypassed_.load(std::memory_order_relaxed);
+            pushed.fallback_count = fallback_count_.load(std::memory_order_relaxed);
+            if (auto* sink = sink_.load()) sink->push("dns_status", pushed.to_json().dump());
         }
     }
 
@@ -266,31 +331,26 @@ private:
         {
             std::lock_guard lk(status_mu_);
             if (st.recovery.empty() && !recovery_.empty()) st.recovery = recovery_;
-            if (status_ == st) return;
+            if (status_.same_discrete_state(st)) return;
             status_ = st;
         }
         PC_LOG_INFO("[DNS-MGR] status {}{}", st.state, st.error.empty() ? "" : " (" + st.error + ")");
+        st.cache_hits     = cache_hits_.load(std::memory_order_relaxed);
+        st.proxied        = proxied_.load(std::memory_order_relaxed);
+        st.bypassed       = bypassed_.load(std::memory_order_relaxed);
+        st.fallback_count = fallback_count_.load(std::memory_order_relaxed);
         if (auto* sink = sink_.load()) sink->push("dns_status", st.to_json().dump());
     }
-    void set_running() {
-        set_status(DnsStatus{"running", forwarder_ && forwarder_->tcp_only(), {},
-                             current_cfg_.listen_host, {}});
-    }
-    void fail(const char* why, const DnsConfig& cfg) {
-        set_status(DnsStatus{"failed", false, why, cfg.listen_host, {}});
+
+    void fail(const char* why) {
+        DnsStatus st;
+        st.state = "failed";
+        st.mode = "transparent";
+        st.error = why;
+        set_status(std::move(st));
     }
 
-    std::mutex req_mu_;
-    std::condition_variable req_cv_;
-    std::optional<request_t> pending_;
-    bool stopping_ = false;
-    std::thread worker_;
-    mutable std::mutex status_mu_;
-    DnsStatus status_;
-    std::string recovery_;
-    std::atomic<frontend_push_sink*> sink_{nullptr};
-
-    // Proxied TCP :53 goes to the configured upstream (proxy/tcp_dns_upstream.hpp).
+    // Proxied DNS upstream endpoint published lock-free for DnsResolver & TCP:53.
     void publish_tcp_dns_upstream(const DnsConfig& cfg) {
         const auto ep = tcp_dns::resolve(cfg.upstream_host, cfg.upstream_port);
         const auto prev = tcp_dns::current();
@@ -299,123 +359,62 @@ private:
         tcp_dns_logged_ = true;
         if (ep.fallback) {
             PC_LOG_WARN("[DNS-MGR] dns.upstream_host '{}' is not a usable IPv4 address; "
-                        "proxied TCP:53 goes to 8.8.8.8:53", cfg.upstream_host);
+                        "proxied DNS goes to 8.8.8.8:53", cfg.upstream_host);
         } else {
-            PC_LOG_INFO("[DNS-MGR] Proxied TCP:53 -> {}:{}", cfg.upstream_host, ep.port);
-        }
-    }
-    bool tcp_dns_logged_ = false;
-
-    asio::io_context& ioc_;
-    std::filesystem::path state_file_;
-    mutable std::mutex forwarder_mu_;
-    std::shared_ptr<dns_forwarder> forwarder_;
-    DnsConfig current_cfg_{};
-    std::string current_proxy_host_;
-    uint16_t current_proxy_port_ = 0;
-    socks5_credentials current_proxy_creds_;
-    bool system_dns_modified_ = false;
-    std::vector<system_dns::InterfaceDnsState> saved_states_;
-
-    bool start_forwarder(const DnsConfig& cfg,
-                         const std::string& proxy_host, uint16_t proxy_port,
-                         const socks5_credentials& proxy_creds) {
-        auto fwd = std::make_shared<dns_forwarder>(
-            ioc_, cfg.listen_host, cfg.listen_port,
-            proxy_host, proxy_port,
-            cfg.upstream_host, cfg.upstream_port,
-            proxy_creds);
-        if (fwd->start()) {
-            {
-                std::lock_guard lk(forwarder_mu_);
-                forwarder_ = fwd;
-            }
-            PC_LOG_INFO("[DNS-MGR] Forwarder started{}: {}:{} -> SOCKS5 {}:{}{} -> {}:{}",
-                         fwd->tcp_only() ? " (TCP only)" : "",
-                         cfg.listen_host, cfg.listen_port,
-                         proxy_host, proxy_port,
-                         proxy_creds.empty() ? "" : " (auth)",
-                         cfg.upstream_host, cfg.upstream_port);
-            current_proxy_host_ = proxy_host;
-            current_proxy_port_ = proxy_port;
-            current_proxy_creds_ = proxy_creds;
-            return true;
-        } else {
-            PC_LOG_WARN("[DNS-MGR] Forwarder failed to start");
-            fwd->stop();
-            return false;
+            PC_LOG_INFO("[DNS-MGR] Proxied DNS upstream -> {}:{}", cfg.upstream_host, ep.port);
         }
     }
 
-    void stop_forwarder() {
-        std::shared_ptr<dns_forwarder> fwd;
-        {
-            std::lock_guard lk(forwarder_mu_);
-            fwd = std::move(forwarder_);
-        }
-        if (fwd) {
-            fwd->stop();
-            PC_LOG_INFO("[DNS-MGR] Forwarder stopped");
-        }
-    }
-
-    // nullptr on success, else the failure reason for DnsStatus::error.
-    const char* set_system_dns(const std::string& listen_host) {
-        auto interfaces = system_dns::enumerate_active_interfaces();
-        if (interfaces.empty()) {
-            PC_LOG_WARN("[DNS-MGR] No active IPv4 interfaces found, skip system DNS");
-            return "no_interface";
-        }
-
-        // Do not modify any interface unless crash recovery is available.
-        if (!system_dns::save_state(state_file_, interfaces)) {
-            PC_LOG_WARN("[DNS-MGR] Failed to save original DNS; leaving system DNS unchanged");
-            return "backup_failed";
-        }
-
-        bool all_ok = true;
-        for (const auto& st : interfaces) {
-            if (system_dns::set_interface_dns(st.adapter_guid, {listen_host})) {
-                saved_states_.push_back(st);
-                PC_LOG_INFO("[DNS-MGR] Set DNS {} on {} (had: {} servers)",
-                             listen_host, st.friendly_name, st.dns_servers.size());
-            } else {
-                all_ok = false;
-                break;
-            }
-        }
-        system_dns_modified_ = !saved_states_.empty();
-        if (!system_dns_modified_) {
-            // Nothing succeeded; no point keeping state file
+    bool restore_legacy_system_dns() {
+        if (saved_states_.empty()) {
             system_dns::delete_state(state_file_);
-            saved_states_.clear();
+            return true;
         }
-        return all_ok ? nullptr : "set_failed";
-    }
-
-    bool restore_system_dns() {
-        if (saved_states_.empty()) return true;
         std::vector<system_dns::InterfaceDnsState> failed;
         for (const auto& st : saved_states_) {
             if (system_dns::restore_interface_dns(st)) {
-                PC_LOG_INFO("[DNS-MGR] Restored DNS on {}: mode={} servers={}",
-                             st.friendly_name, st.automatic ? "automatic" : "manual",
-                             st.dns_servers.size());
+                PC_LOG_INFO("[DNS-MGR] Restored legacy DNS on {}: mode={} servers={}",
+                            st.friendly_name, st.automatic ? "automatic" : "manual",
+                            st.dns_servers.size());
             } else {
                 failed.push_back(st);
             }
         }
         if (!failed.empty()) {
             saved_states_ = std::move(failed);
-            system_dns_modified_ = true;
-            PC_LOG_WARN("[DNS-MGR] DNS restore incomplete; keeping backup for retry");
+            PC_LOG_WARN("[DNS-MGR] Legacy DNS restore incomplete; keeping dns_state.json for retry");
             return false;
         }
         system_dns::delete_state(state_file_);
         saved_states_.clear();
-        system_dns_modified_ = false;
         return true;
     }
+
+    std::filesystem::path state_file_;
+    std::atomic<bool> transparent_available_{true};
+    std::atomic<bool> active_{false};
+
+    std::mutex handler_mu_;
+    transparent_handler_t transparent_handler_;
+
+    std::mutex req_mu_;
+    std::condition_variable req_cv_;
+    std::optional<DnsConfig> pending_;
+    bool stopping_ = false;
+    std::thread worker_;
+
+    mutable std::mutex status_mu_;
+    DnsStatus status_;
+    std::string recovery_;
+    std::atomic<frontend_push_sink*> sink_{nullptr};
+
+    std::atomic<uint64_t> cache_hits_{0};
+    std::atomic<uint64_t> proxied_{0};
+    std::atomic<uint64_t> bypassed_{0};
+    std::atomic<uint64_t> fallback_count_{0};
+
+    bool tcp_dns_logged_ = false;
+    std::vector<system_dns::InterfaceDnsState> saved_states_;
 };
 
 } // namespace clew

@@ -1458,182 +1458,6 @@ def _flush_windows_dns_cache() -> None:
         pass
 
 
-def _parse_dns_question(pkt: bytes) -> tuple[str, int] | None:
-    """Extract lowercase QNAME and QTYPE from the first question of a DNS wire packet."""
-    import struct
-    if len(pkt) < 17:
-        return None
-    pos = 12
-    labels: list[str] = []
-    while pos < len(pkt):
-        ln = pkt[pos]
-        pos += 1
-        if ln == 0:
-            break
-        if ln >= 64 or pos + ln > len(pkt):
-            return None
-        labels.append(pkt[pos:pos + ln].decode("ascii", errors="replace").lower())
-        pos += ln
-    if pos + 4 > len(pkt):
-        return None
-    qtype = struct.unpack("!H", pkt[pos:pos + 2])[0]
-    return ".".join(labels), qtype
-
-
-def _build_dns_override_reply(query: bytes, ipv4_str: str, ttl: int = 60) -> bytes | None:
-    """Build a valid RFC 1035 A reply (or NODATA for non-A) for a synthetic domain."""
-    import struct
-    if len(query) < 17:
-        return None
-    pos = 12
-    while pos < len(query):
-        ln = query[pos]
-        pos += 1
-        if ln == 0:
-            break
-        if ln >= 64 or pos + ln > len(query):
-            return None
-        pos += ln
-    if pos + 4 > len(query):
-        return None
-    qtype = struct.unpack("!H", query[pos:pos + 2])[0]
-    question = query[12:pos + 4]
-    txid = query[:2]
-    if qtype == 1:  # A
-        header = txid + struct.pack("!HHHHH", 0x8180, 1, 1, 0, 0)
-        answer = b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, ttl, 4) + socket.inet_aton(ipv4_str)
-        return header + question + answer
-    # NODATA for AAAA/HTTPS/etc. so Windows Dnscache finishes immediately.
-    header = txid + struct.pack("!HHHHH", 0x8180, 1, 0, 0, 0)
-    return header + question
-
-
-def _make_dns_mock_socks5_server(base_cls, dns_overrides: dict[str, str]):
-    """Subclass Socks5Server locally so e2e_api_test stays decoupled from e2e_rule_policy."""
-    import select
-    import struct
-
-    class DnsMockSocks5Server(base_cls):
-        def __init__(self) -> None:
-            self.dns_overrides = {k.lower().rstrip("."): v for k, v in dns_overrides.items()}
-            self.seen_dns_qnames: list[str] = []
-            super().__init__()
-
-        def take_dns_qnames(self) -> list[str]:
-            with self.lock:
-                out, self.seen_dns_qnames = self.seen_dns_qnames, []
-            return out
-
-        def _maybe_dns_reply(self, payload: bytes) -> bytes | None:
-            parsed = _parse_dns_question(payload)
-            if not parsed:
-                return None
-            qname, _ = parsed
-            with self.lock:
-                self.seen_dns_qnames.append(qname)
-            ip = self.dns_overrides.get(qname)
-            if ip is None:
-                return None
-            return _build_dns_override_reply(payload, ip)
-
-        def _serve(self, conn: socket.socket) -> None:
-            conn.settimeout(15)
-            try:
-                ver, nmethods = self._exact(conn, 2)
-                _ = self._exact(conn, nmethods)
-                conn.sendall(b"\x05\x00")
-                ver, cmd, _, atyp = self._exact(conn, 4)
-                if atyp == 1:
-                    host = socket.inet_ntoa(self._exact(conn, 4))
-                elif atyp == 3:
-                    host = self._exact(conn, self._exact(conn, 1)[0]).decode()
-                elif atyp == 4:
-                    host = socket.inet_ntop(socket.AF_INET6, self._exact(conn, 16))
-                else:
-                    return
-                port = struct.unpack("!H", self._exact(conn, 2))[0]
-                with self.lock:
-                    self.seen.append((host, port))
-                if cmd == 3:
-                    self._udp_associate(conn)
-                    return
-                if cmd != 1:
-                    conn.sendall(b"\x05\x07\x00\x01" + b"\x00" * 6)
-                    return
-                if port == 53 and self.dns_overrides:
-                    conn.sendall(b"\x05\x00\x00\x01" + socket.inet_aton("0.0.0.0") + b"\x00\x00")
-                    length_hdr = self._exact(conn, 2)
-                    qlen = struct.unpack("!H", length_hdr)[0]
-                    qbody = self._exact(conn, qlen)
-                    mock_rep = self._maybe_dns_reply(qbody)
-                    if mock_rep is not None:
-                        conn.sendall(struct.pack("!H", len(mock_rep)) + mock_rep)
-                        return
-                    upstream = socket.create_connection((host, port), timeout=10)
-                    upstream.sendall(length_hdr + qbody)
-                    self._pump(conn, upstream)
-                    return
-                upstream = socket.create_connection((host, port), timeout=10)
-                conn.sendall(b"\x05\x00\x00\x01" + socket.inet_aton("0.0.0.0") + b"\x00\x00")
-                self._pump(conn, upstream)
-            except Exception:
-                pass
-            finally:
-                conn.close()
-
-        def _udp_associate(self, conn: socket.socket) -> None:
-            relay = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            relay.bind(("127.0.0.1", 0))
-            out = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            out.bind(("0.0.0.0", 0))
-            bnd_port = relay.getsockname()[1]
-            conn.sendall(
-                b"\x05\x00\x00\x01" + socket.inet_aton("127.0.0.1") + struct.pack("!H", bnd_port)
-            )
-            client = None
-            try:
-                while True:
-                    readable, _, _ = select.select([conn, relay, out], [], [], 0.5)
-                    for sock in readable:
-                        try:
-                            if sock is conn:
-                                if conn.recv(1) == b"":
-                                    return
-                            elif sock is relay:
-                                data, src = relay.recvfrom(65535)
-                                if len(data) < 10 or data[:3] != b"\x00\x00\x00" or data[3] != 1:
-                                    continue
-                                client = src
-                                host = socket.inet_ntoa(data[4:8])
-                                port = struct.unpack("!H", data[8:10])[0]
-                                with self.lock:
-                                    self.seen_udp.append((host, port))
-                                if port == 53:
-                                    mock_rep = self._maybe_dns_reply(data[10:])
-                                    if mock_rep is not None:
-                                        relay.sendto(data[:10] + mock_rep, client)
-                                        continue
-                                out.sendto(data[10:], (host, port))
-                            else:
-                                data, src = out.recvfrom(65535)
-                                if client is not None:
-                                    hdr = (
-                                        b"\x00\x00\x00\x01"
-                                        + socket.inet_aton(src[0])
-                                        + struct.pack("!H", src[1])
-                                    )
-                                    relay.sendto(hdr + data, client)
-                        except ConnectionResetError:
-                            continue
-            except OSError:
-                pass
-            finally:
-                relay.close()
-                out.close()
-
-    return DnsMockSocks5Server()
-
-
 class _RejectingTcpServer:
     """Instant-fail TCP proxy listener so fail-open completes in milliseconds."""
 
@@ -1722,7 +1546,7 @@ def test_dns_proxy_roundtrip():
             infos = socket.getaddrinfo("sys-dns-via-socks.test", 80, socket.AF_INET)
             ips = {item[4][0] for item in infos}
             assert "198.51.100.43" in ips, f"synthetic domain did not resolve via proxy: {ips}"
-            seen_qnames = RECORDER.take_dns_qnames()
+            seen_qnames = [q for q, _ in RECORDER.take_dns_qnames()]
             assert "sys-dns-via-socks.test" in seen_qnames, (
                 f"RECORDER never saw sys-dns-via-socks.test: {seen_qnames}"
             )
@@ -1734,7 +1558,7 @@ def test_dns_proxy_roundtrip():
             infos2 = socket.getaddrinfo("sys-dns-via-socks.test", 80, socket.AF_INET)
             ips2 = {item[4][0] for item in infos2}
             assert "198.51.100.43" in ips2, f"cached resolution mismatch: {ips2}"
-            seen_after_cache = RECORDER.take_dns_qnames()
+            seen_after_cache = [q for q, _ in RECORDER.take_dns_qnames()]
             assert "sys-dns-via-socks.test" not in seen_after_cache, (
                 f"expected TTL cache hit, but upstream saw: {seen_after_cache}"
             )
@@ -1747,7 +1571,7 @@ def test_dns_proxy_roundtrip():
                 socket.getaddrinfo("router.bypass.test", 80, socket.AF_INET)
             except OSError:
                 pass  # Expected NXDOMAIN from local DNS
-            seen_after_bypass = RECORDER.take_dns_qnames()
+            seen_after_bypass = [q for q, _ in RECORDER.take_dns_qnames()]
             assert "router.bypass.test" not in seen_after_bypass, (
                 f"bypassed suffix leaked to proxy: {seen_after_bypass}"
             )
@@ -2041,10 +1865,7 @@ def main() -> int:
             print("SKIP: --exe needs an elevated shell (WinDivert)")
             return 2
         from e2e_rule_policy import Socks5Server
-        RECORDER = _make_dns_mock_socks5_server(
-            Socks5Server,
-            {"sys-dns-via-socks.test": "198.51.100.43"},
-        )
+        RECORDER = Socks5Server(dns_overrides={"sys-dns-via-socks.test": "198.51.100.43"})
         proc, work = _launch(args.exe.resolve())
     rc = 1
     graceful_ok = True

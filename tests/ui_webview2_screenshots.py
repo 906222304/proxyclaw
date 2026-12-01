@@ -413,16 +413,27 @@ def main() -> int:
 
             page.on("console", on_console)
             page.on("pageerror", on_pageerror)
+            # Let the initial navigation finish before reloading: interrupting
+            # an in-flight first load over CDP intermittently leaves #root empty
+            # on busy CI runners.
+            try:
+                page.wait_for_load_state("load", timeout=15000)
+            except Exception as e:  # noqa: BLE001
+                console.append(f"[info] pre-reload load wait: {e!r}")
             # Reload so console output from the very first render is captured.
             # The URL carries the session token, so a reload keeps auth.
-            page.reload(wait_until="load")
+            page.reload(wait_until="load", timeout=30000)
 
             vp = page.evaluate("[innerWidth, innerHeight, devicePixelRatio]")
             console.append(f"[info] viewport {vp}")
             print(f"viewport (real window client area): {vp}")
 
             try:
-                wait_js(page, "document.querySelector('#root')?.childElementCount > 0")
+                wait_js(page, "document.querySelector('#root')?.childElementCount > 0", timeout_ms=15000)
+            except TimeoutError:
+                console.append(f"[info] #root empty after first reload, retrying once: {page_diag(page)}")
+                page.reload(wait_until="load", timeout=30000)
+                wait_js(page, "document.querySelector('#root')?.childElementCount > 0", timeout_ms=25000)
             finally:
                 console.append(f"[info] after reload {page_diag(page)}")
             page.get_by_role("tablist", name="主导航").wait_for(timeout=30000)
@@ -430,15 +441,46 @@ def main() -> int:
             page.locator('[data-connected="true"]').wait_for(timeout=30000)
             # Process tree data arrives over the WebView2 push channel after the
             # ready handshake; wait until at least one process row is shown.
-            page.locator("[data-depth]").first.wait_for(timeout=30000)
+            try:
+                page.locator("[data-depth]").first.wait_for(timeout=15000)
+            except Exception:
+                # One explicit replay request in case the first push raced reload.
+                try:
+                    page.evaluate("window.chrome?.webview?.postMessage({ type: 'ready' })")
+                except Exception:
+                    pass
+                page.locator("[data-depth]").first.wait_for(timeout=20000)
             # The first push can predate the end of the initial rundown. Wait
             # for the backend to verify its tree, then for the UI to show (at
             # least most of) it and stop changing, so every screenshot below
             # sees the full tree including proxyclaw.exe itself.
             backend_count = wait_tree_ready(token, proc)
             want = max(1, int(backend_count * 0.7))
-            wait_js(page,
-                f"Number(document.querySelector('[data-testid=process-count]')?.textContent) >= {want}")
+            proc_count_expr = f"Number(document.querySelector('[data-testid=process-count]')?.textContent) >= {want}"
+            try:
+                wait_js(page, proc_count_expr, timeout_ms=10000)
+            except TimeoutError:
+                cur_diag = page.evaluate(
+                    "({count: document.querySelector('[data-testid=process-count]')?.textContent, "
+                    "roots: window.__clew_debug?.tree?.()?.length ?? null, "
+                    "connected: window.__clew_debug?.connected?.() ?? null})"
+                )
+                console.append(
+                    f"[info] process-count < {want} (backend={backend_count}, ui={cur_diag}); "
+                    "re-sending ready handshake"
+                )
+                page.evaluate("window.chrome?.webview?.postMessage({ type: 'ready' })")
+                try:
+                    wait_js(page, proc_count_expr, timeout_ms=25000)
+                except TimeoutError as e:
+                    final_diag = page.evaluate(
+                        "({count: document.querySelector('[data-testid=process-count]')?.textContent, "
+                        "roots: window.__clew_debug?.tree?.()?.length ?? null, "
+                        "connected: window.__clew_debug?.connected?.() ?? null})"
+                    )
+                    raise TimeoutError(
+                        f"{e} (backend_count={backend_count}, want={want}, ui={final_diag})"
+                    ) from e
             settle_start = stable_since = time.time()
             prev = None
             while time.time() - stable_since < 1.5:

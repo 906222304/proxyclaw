@@ -6,41 +6,59 @@ Ordered by how often users actually hit the issue, most common first.
 
 ---
 
-## 1. Double-clicking does nothing / no UAC prompt appears
+## 1. Double-clicking does nothing / no UAC prompt / HTTP 404 in UI
 
-**Symptom**: A black window flashes and disappears, or nothing happens at all.
+**Symptom**: A black window flashes and disappears, nothing happens, or the UI shows `HTTP ERROR 404` / a blank page.
 
 **Causes** (in order of likelihood):
 
 1. **Not logged in as administrator**: ProxyClaw can't elevate via RunAs; the current Windows account itself needs admin privileges. Run `whoami /groups | findstr "S-1-5-32-544"` in a terminal to confirm.
-2. **WebView2 Runtime not installed**: built into Windows 11 and recent Windows 10; download the [Evergreen Standalone Installer from Microsoft](https://developer.microsoft.com/microsoft-edge/webview2/) on stripped-down or offline systems. Since v0.13.1, if the window cannot be created a dialog shows the address to open the UI in a browser; the proxy keeps running until you close that dialog (earlier versions quit after one hour).
-3. **UAC disabled by group policy**: check `Control Panel → User Accounts → Change User Account Control settings` — don't set it to "Never notify". Especially relevant on domain-joined machines.
+2. **WebView2 Runtime not installed**: built into Windows 11 and recent Windows 10; download the [Evergreen Standalone Installer from Microsoft](https://developer.microsoft.com/microsoft-edge/webview2/) on stripped-down or offline systems. If window creation fails, a dialog shows the browser URL while the proxy keeps running until dismissed.
+3. **Missing `frontend/dist` next to `proxyclaw.exe`**: extract the full portable zip — do not copy `proxyclaw.exe` alone. Since v0.18.1, non-ASCII / Unicode install paths (e.g. Chinese directories) are fully supported; if an older build returned 404 from a non-ASCII path, upgrade to v0.18.1+.
+4. **UAC disabled by group policy**: check `Control Panel → User Accounts → Change User Account Control settings` (avoid "Never notify").
 
-**To diagnose**: right-click `proxyclaw.exe` → "Run as administrator". If it still flashes and dies, open `Event Viewer → Windows Logs → Application` and look at the latest Application Error entry — it'll show the crashing module.
+**To diagnose**: right-click `proxyclaw.exe` → "Run as administrator". If it still crashes immediately, check `Event Viewer → Windows Logs → Application` for the crashing module.
 
 ## 2. UI starts but proxy is not working
 
-**Symptom**: UI is up, you've added a rule, but the target app's traffic still goes direct.
+**Symptom**: UI is up and a rule is added, but the target app's traffic still goes direct.
 
 **Walk through these checks in order**:
 
-1. **Is the rule toggle ON?** New rules default to OFF — you need to flip the switch on. The Rules page shows the state.
-2. **Does the SOCKS5 backend actually work?** Each proxy group has a latency-test button (the small refresh-style icon). Use it to verify the backend is reachable. A failure names the stage: "connect" means the proxy is not listening at that host/port; "handshake" usually means it wants authentication or is not SOCKS5 (ProxyClaw supports SOCKS5 without authentication only; saving a group with type http or a user/password is rejected); "remote" means the proxy works but cannot reach the test URL.
-3. **Process matched but traffic doesn't go through proxy**:
-   - Check the `Protocol` field on the rule. If it's TCP only, UDP traffic won't be proxied; pick `Both` for full coverage.
-   - Is the destination on a local / loopback network? By design `default_exclude_cidrs` excludes 127/8 + 10/8 + 172.16/12 + 192.168/16 + 169.254/16, so traffic to those ranges stays direct (avoids breaking local services). To proxy a specific intranet range, edit `default_exclude_cidrs` to remove that CIDR.
-4. **Short-lived processes (git / curl / gh) work only sometimes**: before v0.10 their first connection nearly always escaped (the process connects ~150 ms after birth; ETW announces it 1–2 s later). Since v0.10 the SOCKET layer resolves the process synchronously and the NETWORK layer holds the connection's first SYN until the decision lands ("SYN parking"). Check `tcp_syn_parking` in `GET http://127.0.0.1:18080/api/stats` (since v0.10.2 the API needs a session token: start ProxyClaw with `PROXYCLAW_API_TOKEN=<32+ random chars>` and the `--dev-hooks` argument — since v0.13.1 release builds read that variable only with `--dev-hooks` — then run `curl -H "X-ProxyClaw-Token: <same value>" http://127.0.0.1:18080/api/stats`):
-   - `parking.released_by_watchdog` and `socket.late_rejected_proxied` keep growing = decisions arrive too late and the proxy is missing flows. Set `log_level` to `debug` and look at the `[TreeMgr] Sync-resolved … in Nus` timings around `[SYN-PARK] watchdog released`.
-   - `parking.pool_in_use` does not return to 0 while nothing is connecting = pool leak; please report it with the log.
-   - If you suspect parking itself broke a connection: add `"tcp_syn_parking": { "enabled": false }` to `proxyclaw.json` and restart. That restores the old behavior (short-lived processes escape again, but the new code is out of the picture). The log says `[SYN-PARK] disabled by config`.
+1. **Is the rule toggle ON?** New rules default to OFF — enable the switch on the Rules page.
+2. **Does the SOCKS5 backend actually work?** Click the latency-test button on the proxy group:
+   - **Connect failed**: the proxy is not listening on that `host:port`;
+   - **SOCKS5 handshake / auth failed**: the upstream is not SOCKS5 or requires credentials — since v0.17, **SOCKS5 RFC 1929 username/password authentication** is supported (`user` / `password` fields in the proxy group editor; HTTP upstreams remain unsupported and return HTTP 400);
+   - **Remote connect failed**: the proxy is reachable but cannot connect to the test URL.
+3. **Process matched but traffic goes direct**:
+   - Check the rule's `Protocol` (`TCP` / `UDP` / `Both`). Since v0.19, even TCP-only rules automatically proxy port-53 DNS (UDP:53 / TCP:53) for matched processes to prevent DNS leaks, while non-53 UDP follows the rule protocol.
+   - Check private/loopback exclusions: `default_exclude_cidrs` keeps `127.0.0.0/8`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16`, and local-scope IPv6 (`::1`, `fe80::/10`, `fc00::/7`) direct. Inspect the **Proxy · Rule** column in the Network view to see the exact per-connection decision reason.
+4. **Short-lived processes (`git` / `curl` / `gh`) occasionally miss the proxy**: WinDivert mode enables TCP SYN parking (`tcp_syn_parking`) and UDP first-packet parking (`udp_first_packet`) by default. Check `tcp_syn_parking` and `decisions` in **Settings → Engine Status** or an exported diagnostics ZIP:
+   - Growing `parking.released_by_watchdog` means decisions arrived after the watchdog deadline; switch `log_level` to `debug` and check `[TreeMgr] Sync-resolved` timings.
+   - To rule out parking in compatibility testing, set `"tcp_syn_parking": { "enabled": false }` in `proxyclaw.json` and restart.
+5. **IPv6 timeouts or direct fallback**: `ipv6.mode` defaults to `block` (non-local IPv6 flows from proxied processes receive an immediate RST/drop and `AAAA` queries get empty NODATA for fast IPv4 fallback). If your SOCKS5 proxy has IPv6 egress, switch `ipv6.mode` to `proxy` and run the group's IPv6 probe; groups without IPv6 egress automatically fall back to `block` for 5 minutes.
 
-## 3. WinDivert64.sys locked when upgrading
+## 3. Hook mode (driverless mode) issues (v0.17+)
+
+If loading the WinDivert kernel driver is not possible (anti-cheat software, enterprise driver policy, etc.), switch **Settings → Interception Mode** to **Hook** and restart — `WinDivert64.sys` is never loaded.
+
+**Common symptoms & checks**:
+
+1. **A process is skipped or not injected**: check the Hook skip-reason breakdown in **Settings → Engine Status** or the badge next to the process:
+   - **Sandbox skipped (`restricted`)**: AppContainer / low-integrity processes (some browser renderers, Store sandboxes) block user-mode DLL injection;
+   - **Signed-only skipped (`signed_only`)**: processes enforcing `ProcessSignaturePolicy` (Microsoft/Store-signed only) or PPL refuse unsigned DLLs;
+   - **32-bit processes (WOW64)**: supported natively since v0.17 via `proxyclaw_hook32.dll` (make sure both `proxyclaw_hook64.dll` and `proxyclaw_hook32.dll` sit beside `proxyclaw.exe`);
+   - **Injection failed (`failed` / `open_failed`)**: often caused by antivirus blocking `CreateRemoteThread` / `LoadLibraryW`; add the ProxyClaw folder to your AV exclusions.
+2. **DNS resolution in Hook mode (v0.19+)**:
+   - `getaddrinfo` / `GetAddrInfoW` / `GetAddrInfoExW` and direct UDP/TCP:53 from proxied processes are resolved to real IPs over `\\.\pipe\proxyclaw-hook-dns-v1` through that process's proxy group without touching Windows NIC DNS settings;
+   - Single-label hosts, built-in LAN suffixes (`.local`, `.lan`, `.home.arpa`, `.internal`, `.localdomain`), and custom `dns.bypass_suffixes` bypass to local OS resolution;
+   - If the upstream proxy is unreachable, proxied processes fail closed to prevent leaks; if the host exits or the pipe is unavailable, hooks fail open to the original Winsock resolver.
+
+## 4. WinDivert64.sys locked when upgrading
 
 **Symptom**: Extracting a new version's zip fails with "file in use, cannot replace `WinDivert64.sys`".
 
-**Why**: The driver is a kernel-mode service (service name = `WinDivert`). Even if `proxyclaw.exe` exits, the service may not stop immediately on certain code paths (abnormal exit, installer race), and the file stays locked.
-
-**Recovery flow**:
+**Why**: The driver is a kernel service (`WinDivert`). After an abnormal exit, the service may remain registered and lock the file.
 
 ```mermaid
 flowchart TD
@@ -56,76 +74,64 @@ flowchart TD
     I --> F
 ```
 
-**sc commands** (admin PowerShell):
+Run in an **elevated PowerShell**:
 
 ```powershell
 sc.exe stop WinDivert
 sc.exe delete WinDivert
 ```
 
-The explicit `.exe` suffix avoids collision with PowerShell's built-in `Set-Content` alias. `delete` does **not** remove the `WinDivert64.sys` file from disk — it only unregisters the service from the SCM. The next `proxyclaw.exe` start re-registers it.
+The explicit `.exe` suffix avoids colliding with PowerShell's `Set-Content` alias. `delete` only unregisters the service from SCM; it does not delete `WinDivert64.sys`.
 
-## 4. DNS resolution breaks after enabling DNS Proxy
+## 5. DNS anti-pollution and resolution issues (v0.19 adapter-free architecture)
 
-**Symptom**: After turning on Settings → DNS Proxy, browsers and other apps can't resolve any DNS.
+Since v0.19, ProxyClaw **never modifies Windows network adapter DNS settings** (no `127.0.0.2` NIC swap), eliminating crash residue and machine-wide DNS outages:
 
-**What to do**:
+- **Per-process DNS (always on in both WinDivert & Hook modes)**: intercepts UDP:53 / TCP:53 (plus `getaddrinfo*` in Hook mode) for proxied processes and resolves via that process's proxy group against `dns.upstream_host:53` (default `8.8.8.8:53`, SOCKS5 UDP with automatic TCP fallback and TTL cache). Fails closed when the proxy is down to prevent leaks; exits cleanly back to direct on shutdown.
+- **System-wide DNS anti-pollution (WinDivert opt-in toggle, default OFF)**: enabling **Settings → Network → System DNS Anti-Pollution** transparently intercepts Windows `Dnscache` UDP:53 via WinDivert without touching NIC DNS settings. Built-in LAN and custom `dns.bypass_suffixes` go directly to local DNS; **when the default proxy is unreachable, system DNS automatically fails open to local DNS** (Settings and Engine Status display a fallback badge and auto-recover once the proxy returns).
+- **Intranet / corporate domains routed through proxy**: add suffixes (e.g. `corp.example, internal.net`) to `dns.bypass_suffixes` in **Settings → Network → System DNS Anti-Pollution**; takes effect immediately without restarting.
+- **Upstream `8.8.8.8:53` unreachable**: change `dns.upstream_host` to `1.1.1.1` or another reachable IPv4 DNS server.
+- **Leftover `127.0.0.2` from upgrading an older build (v0.18 or earlier)**: v0.19 still runs one-time startup recovery if a legacy `dns_state.json` exists. If the backup file was deleted manually, reset IPv4 DNS to "Obtain DNS server address automatically" in Windows Network Adapter Properties.
 
-1. **Normal path**: turn off Settings → DNS Proxy. ProxyClaw will automatically restore the original system DNS.
-2. **ProxyClaw crashed before it could restore**: launch ProxyClaw again — it detects the leftover `dns_state.json` and restores the original DNS on startup.
-3. **Can't get ProxyClaw running / never want to use this feature again**: reset DNS manually — `Control Panel → Network and Sharing Center → Change adapter settings → right-click your network adapter → Properties → IPv4 → Obtain DNS automatically`.
+## 6. Reading logs & one-click diagnostics export (v0.18+)
 
-**Root cause to fix**: DNS Proxy startup failure is usually because the upstream is unreachable. `Settings → DNS Proxy → upstream` defaults to `8.8.8.8:53`. If your network blocks 8.8.8.8 (common in some regions), change it to `1.1.1.1:53` or your ISP's DNS.
+- **Log file**: `proxyclaw.log` beside `proxyclaw.exe`. Switch **Settings → Log Level** to `debug` (live, no restart).
+- **Diagnostics ZIP**: click **Export Diagnostics** in **Settings → Engine Status** (`GET /api/diagnostics/export`) to download a single sanitized archive containing `summary.json` (runtime stats, DNS/Hook/resource-cap counters, process & connection summary), `config.sanitized.json` (SOCKS5 passwords automatically replaced with `[REDACTED]`), and recent logs.
 
-**TCP port 53 from proxied processes** (e.g. Chrome's built-in resolver falling back to TCP) does not go through the DNS Proxy: the TCP relay sends it to the same `upstream` (`dns.upstream_host:dns.upstream_port`) through that process's proxy group, whether or not DNS Proxy is on. The relay can only use an IPv4 address, so if upstream is a hostname, IPv6, `127.x` or `0.0.0.0`, it falls back to `8.8.8.8:53` and logs a warning. Before v0.13.1 this was always `8.8.8.8:53`, and changing upstream had no effect on it.
-
-## 5. Reading the log
-
-**Location**: `proxyclaw.log` in the same directory as `proxyclaw.exe`.
-
-**Verbosity**: Settings → Log Level → `debug` (default is `info`). Takes effect immediately, no restart needed.
-
-**Common errors**:
+**Common log keywords**:
 
 | Keyword | Meaning | Usual cause |
 |---|---|---|
-| `WinDivertOpen failed` | Driver couldn't open | Not running as admin; driver not installed properly |
-| `socks5 handshake failed` | Can't reach SOCKS5 upstream | Wrong host:port; backend not running; firewall blocking |
-| `bind 18080 failed` | API port in use | Another ProxyClaw already running, or another program is bound to 18080 |
-| `ETW session creation failed` | Process monitoring couldn't start | Not running as admin; rare same-named ETW session conflict |
+| `WinDivertOpen failed` | Driver couldn't open | Not elevated, security software blocking driver, or try Hook mode |
+| `socks5 handshake failed` / `auth failed` | Upstream SOCKS5 connect/auth failed | Wrong `host:port`, proxy stopped, or mismatched username/password |
+| `bind 18080 failed` | Management API port in use | Another ProxyClaw instance or program already bound `:18080` |
+| `ETW session creation failed` | Process monitor failed to start | Insufficient privileges or conflicting ETW session name |
+| `Upstream proxy unreachable; system DNS failing open` | System DNS failed open to local DNS | Default proxy offline; local DNS took over cleanly until proxy recovers |
 
-## 6. Filing an issue
+## 7. Filing an issue
 
-The most useful information to include:
+Include:
 
-1. ProxyClaw version (visible in the bottom-left corner of the UI)
-2. Windows version (run `winver`, include the build number if possible)
-3. Steps to reproduce — be specific about which button you clicked, which rule you added
-4. The last 200 lines of `proxyclaw.log` (set log_level to `debug` and reproduce once before grabbing the log)
-5. Whether the issue is reliably reproducible
+1. The sanitized diagnostics ZIP from **Settings → Engine Status → Export Diagnostics** (switch `log_level` to `debug` and reproduce once first);
+2. Windows version (`winver` build number) and interception mode (`windivert` / `hook`);
+3. Exact reproduction steps and whether it reproduces reliably.
 
 [File an issue on GitHub](https://github.com/906222304/proxyclaw/issues/new).
 
-## 7. "Start after Windows login" cannot be turned on
+## 8. "Start after Windows login" cannot be turned on
 
-**Symptom**: the switch in Settings is greyed out, or turning it on reports that the current folder can be modified by normal users; or it is already on and a yellow warning says the existing autostart task is an elevation risk.
+**Symptom**: the toggle in Settings is disabled and warns that normal users can modify the folder, or an existing task shows an elevation-risk warning.
 
-**Why**: autostart uses a scheduled task that starts ProxyClaw elevated **without a UAC prompt**. If the folder containing `proxyclaw.exe` (or a DLL in it, the `frontend` UI files, or a parent folder) can be modified by unelevated programs, any program running under your account could replace those files and silently get administrator rights at your next logon. Since v0.13.1 autostart can only be enabled when those locations are modifiable exclusively by Administrators / SYSTEM / TrustedInstaller (`Downloads`, `Desktop` or a folder such as `D:\Tools` usually are not).
+**Why**: autostart creates a scheduled task that launches ProxyClaw elevated **without a UAC prompt**. If an unelevated process can modify `proxyclaw.exe`, its DLLs, `frontend/dist`, or a parent directory, any program in your user session could escalate to Administrator at next logon. Autostart is allowed only when those paths are writable exclusively by `Administrators` / `SYSTEM` / `TrustedInstaller`.
 
 **Fix**:
+1. Move the entire ProxyClaw directory (as administrator) to `C:\Program Files\ProxyClaw`;
+2. Launch from the new location and enable the toggle (toggle off and on again to recreate an older task).
 
-1. Move the whole ProxyClaw folder (as administrator) to `C:\Program Files\ProxyClaw` — Program Files is admin-only by default.
-2. Start ProxyClaw from the new location and turn the switch on. If an old task still points to the previous location, turn the switch off and on again to re-create it.
-3. A folder of your own also works, provided it and its files are owned by Administrators (or SYSTEM / TrustedInstaller) and normal users only have read/execute rights. The warning names the exact file or folder and the account that has write access.
+## 9. `PROXYCLAW_DEV_URL` / `PROXYCLAW_API_TOKEN` / `WEBVIEW2_*` have no effect
 
-A task registered before the upgrade that points to an unsafe location is not deleted automatically, but Settings and `proxyclaw.log` warn about it; fix it as above.
+Release builds ignore and strip these dev/test environment variables at startup because HKCU variables are writable by unelevated processes. Pass `--dev-hooks` on an **elevated** command line when developing or running test harnesses (`proxyclaw.exe --dev-hooks`). Debug builds always honour them.
 
-## 8. PROXYCLAW_DEV_URL / PROXYCLAW_API_TOKEN / WEBVIEW2_* have no effect
+## 10. Console mode
 
-Since v0.13.1 release builds **ignore** these developer/test environment variables and remove them from the process environment at startup (the log says `Ignoring environment variable …`). User environment variables can be changed without administrator rights while ProxyClaw runs elevated; these variables could send the session token to an arbitrary page, pre-select the API token, or open a debugging port into the embedded browser.
-
-For development or test runs, add `--dev-hooks` to the **elevated** command line to restore the old behaviour, e.g. `proxyclaw.exe --dev-hooks`. Debug builds always honour them.
-
-## 9. Console mode
-
-Without a window (console build, or a debug build's console) ProxyClaw now keeps running until you press Ctrl+C or close the console; on exit it restores DNS before closing WinDivert. Earlier versions quit after one hour.
+Without a window (console or debug console build), ProxyClaw keeps running until Ctrl+C or console close, then cleanly shuts down WinDivert (`Shutdown → join → Close`) or Hook mode before exiting.

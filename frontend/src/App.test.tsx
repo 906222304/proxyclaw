@@ -154,4 +154,32 @@ describe('App', () => {
     const save = [...document.querySelectorAll('button')].find(b => b.textContent === '保存规则')!
     expect(save.disabled).toBe(false)
   })
+
+  it('requests a fresh snapshot replay via postReady once backend tree_ready becomes true', async () => {
+    const { resetNotificationsForTest, startNotifications } = await import('@/api/notify')
+    const posted: unknown[] = []
+    ;(window as unknown as { chrome?: unknown }).chrome = {
+      webview: {
+        postMessage: (m: unknown) => { posted.push(m) },
+        addEventListener: () => {},
+      },
+    }
+    const prevStats = routes['/api/stats']
+    routes['/api/stats'] = { hijacked_pids: 0, auto_rules_count: 1, tree_ready: true, process_count: 42 }
+    resetNotificationsForTest()
+    const qc = createQueryClient()
+    startNotifications(qc)
+    try {
+      expect(posted).toEqual([{ type: 'ready' }])
+      root = createRoot(host)
+      act(() => root.render(<QueryClientProvider client={qc}><App /></QueryClientProvider>))
+      await flush()
+      expect(posted.length).toBeGreaterThanOrEqual(2)
+      expect(posted[1]).toEqual({ type: 'ready' })
+    } finally {
+      routes['/api/stats'] = prevStats
+      delete (window as unknown as { chrome?: unknown }).chrome
+      resetNotificationsForTest()
+    }
+  })
 })

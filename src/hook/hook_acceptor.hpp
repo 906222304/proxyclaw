@@ -13,6 +13,7 @@
 #include <atomic>
 #include <memory>
 
+#include "core/dns_resolver.hpp"
 #include "core/log.hpp"
 #include "hook/hook_flow_table.hpp"
 #include "proxy/ipv6_egress.hpp"
@@ -25,8 +26,10 @@ namespace clew::hook {
 class acceptor {
 public:
     acceptor(asio::io_context& ioc, flow_table& flows, const proxy_group_table& groups,
-             bool ipv6, ipv6_egress* egress = nullptr, session_limiter* limiter = nullptr)
-        : ioc_(ioc), flows_(flows), groups_(groups), ipv6_(ipv6), egress_(egress), limiter_(limiter) {}
+             bool ipv6, ipv6_egress* egress = nullptr, session_limiter* limiter = nullptr,
+             DnsResolver* dns_resolver = nullptr)
+        : ioc_(ioc), flows_(flows), groups_(groups), ipv6_(ipv6), egress_(egress),
+          limiter_(limiter), dns_resolver_(dns_resolver) {}
 
     // The bound port, or 0 when the listener cannot be opened (no IPv6).
     uint16_t start() {
@@ -113,7 +116,8 @@ private:
         dest.v6 = f->v6;
         dest.port = f->port;
         co_await relay_through_proxy(sock, *cfg, dest, src_port, [] {},
-                                     std::chrono::seconds(10), egress_, f->group_id, limiter_);
+                                     std::chrono::seconds(10), egress_, f->group_id, limiter_,
+                                     dns_resolver_);
     }
 
     asio::io_context& ioc_;
@@ -122,6 +126,7 @@ private:
     const bool ipv6_;
     ipv6_egress* egress_;
     session_limiter* limiter_;
+    DnsResolver* dns_resolver_;
     std::unique_ptr<asio::ip::tcp::acceptor> acceptor_;
     uint16_t port_{0};
     std::atomic<bool> running_{false};

@@ -113,6 +113,26 @@ inline const char* ip_exclude_reason_name(IpExcludeReason reason) noexcept {
     return IpExcludeReason::none;
 }
 
+// Rule-only destination checks (skipping global default_exclude_cidrs and
+// IPv6 local-scope), used for proxied processes' port 53 DNS queries so LAN
+// router DNS (192.168.x.x:53, 10.x.x.x:53, fe80::1:53) is still intercepted
+// while explicit per-rule exclude/include filters remain honoured.
+[[nodiscard]] inline IpExcludeReason evaluate_destination_rule_only(
+        const TrafficFilter* rule,
+        uint32_t dest_ip,
+        uint16_t dest_port) noexcept {
+    static const std::vector<CidrRange> no_global;
+    return evaluate_destination(no_global, rule, dest_ip, dest_port);
+}
+
+[[nodiscard]] inline IpExcludeReason evaluate_destination_v6_rule_only(
+        const TrafficFilter* rule,
+        const uint8_t* dest_ip,
+        uint16_t dest_port) noexcept {
+    static const std::vector<CidrRange> no_global;
+    return evaluate_destination_v6(no_global, /*local_scope=*/false, rule, dest_ip, dest_port);
+}
+
 // Immutable-by-convention snapshot of one rule's destination policy, used by
 // the NETWORK workers through PolicyTable. An empty `rule` filter adds nothing
 // to the global excludes (manual hijacks, unmatched pids, removed rules).
@@ -127,6 +147,15 @@ struct IpExcludePolicy {
     [[nodiscard]] IpExcludeReason evaluate_v6(bool local_scope, const uint8_t* dest_ip,
                                               uint16_t dest_port) const noexcept {
         return evaluate_destination_v6(global_cidrs, local_scope, &rule, dest_ip, dest_port);
+    }
+
+    [[nodiscard]] IpExcludeReason evaluate_rule_only(uint32_t dest_ip, uint16_t dest_port) const noexcept {
+        return evaluate_destination_rule_only(&rule, dest_ip, dest_port);
+    }
+
+    [[nodiscard]] IpExcludeReason evaluate_v6_rule_only(const uint8_t* dest_ip,
+                                                        uint16_t dest_port) const noexcept {
+        return evaluate_destination_v6_rule_only(&rule, dest_ip, dest_port);
     }
 };
 

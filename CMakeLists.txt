@@ -403,6 +403,9 @@ if(BUILD_TESTING AND WIN32)
     proxyclaw_unit_test(dns_wire_tests
         SOURCES tests/test_dns_wire.cpp
         FAKES ${CMAKE_SOURCE_DIR}/tests/dns_fakes)
+    proxyclaw_unit_test(dns_core_tests
+        SOURCES tests/test_dns_core.cpp
+        LIBS nlohmann_json::nlohmann_json ws2_32)
     proxyclaw_unit_test(dns_manager_tests
         SOURCES tests/test_dns_manager.cpp
         FAKES ${CMAKE_SOURCE_DIR}/tests/dns_fakes

@@ -652,6 +652,46 @@ public:
                                        dest_ip, dest_port);
     }
 
+    // Destination check for proxied processes' port 53 DNS traffic: skips
+    // global default_exclude_cidrs (so LAN router DNS like 192.168.1.1:53 is
+    // intercepted) and ignores rule.protocol (so TCP-only rules still catch
+    // UDP:53), while still honouring explicit per-rule dst_filter exclusions.
+    [[nodiscard]] IpExcludeReason dns_route_reason(const flat_tree& tree,
+                                                   DWORD pid,
+                                                   uint32_t dest_ip,
+                                                   uint16_t dest_port) const {
+        const uint32_t idx = tree.find_by_pid(pid);
+        if (idx != INVALID_IDX) {
+            const auto& entry = tree.at(idx);
+            if (entry.alive && entry.is_proxied() &&
+                !entry.has_flag(entry_flags::MANUAL_HIJACK)) {
+                for (const auto& rule : auto_rules_) {
+                    if (!rule.matches_process(entry.pid, entry.psn)) continue;
+                    return evaluate_destination_rule_only(&rule.dst_filter, dest_ip, dest_port);
+                }
+            }
+        }
+        return IpExcludeReason::none;
+    }
+
+    [[nodiscard]] IpExcludeReason dns_route_reason_v6(const flat_tree& tree,
+                                                      DWORD pid,
+                                                      const uint8_t* dest_ip,
+                                                      uint16_t dest_port) const {
+        const uint32_t idx = tree.find_by_pid(pid);
+        if (idx != INVALID_IDX) {
+            const auto& entry = tree.at(idx);
+            if (entry.alive && entry.is_proxied() &&
+                !entry.has_flag(entry_flags::MANUAL_HIJACK)) {
+                for (const auto& rule : auto_rules_) {
+                    if (!rule.matches_process(entry.pid, entry.psn)) continue;
+                    return evaluate_destination_v6_rule_only(&rule.dst_filter, dest_ip, dest_port);
+                }
+            }
+        }
+        return IpExcludeReason::none;
+    }
+
     std::optional<RuleMatchResult> get_match_info(const flat_tree& tree, DWORD pid) const {
         uint32_t idx = tree.find_by_pid(pid);
         if (idx == INVALID_IDX) return std::nullopt;

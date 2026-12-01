@@ -78,9 +78,10 @@ app::app(const cli_options& opts, HINSTANCE hinstance)
     , cfg_store_(config_)
     , tree_mgr_(ioc_, strand_)
     , exec_(tree_mgr_, strand_)
+    , dns_resolver_(ioc_, tcp_groups_, &ipv6_block_)
     , dns_mgr_(ioc_, exe_relative("dns_state.json"))
-    , acceptor_(ioc_, *port_tracker_, strand_, tcp_groups_, nullptr, nullptr, &tcp_limiter_)
-    , acceptor_v6_(ioc_, *port_tracker_, strand_, tcp_groups_, &v6_flows_, &ipv6_egress_, &tcp_limiter_)
+    , acceptor_(ioc_, *port_tracker_, strand_, tcp_groups_, nullptr, nullptr, &tcp_limiter_, &dns_resolver_)
+    , acceptor_v6_(ioc_, *port_tracker_, strand_, tcp_groups_, &v6_flows_, &ipv6_egress_, &tcp_limiter_, &dns_resolver_)
     , socks5_udp_mgr_(ioc_, {})
     , projection_(tree_mgr_, strand_)
     , cfg_bridge_(cfg_store_)
@@ -125,6 +126,7 @@ app::app(const cli_options& opts, HINSTANCE hinstance)
     PC_LOG_INFO("Loaded {} auto rules", config_.get_v2().auto_rules.size());
 
     sync_groups();
+    dns_resolver_.set_bypass_suffixes(config_.get_v2().dns.bypass_suffixes);
     dns_mgr_.recover_crash_state();
 
     hook_mode_requested_ = uses_hook(config_.get_v2().interception);
@@ -135,7 +137,7 @@ app::app(const cli_options& opts, HINSTANCE hinstance)
         // binds its [::1] relay in start_traffic_layers().
         hook_ = std::make_unique<hook::mode>(ioc_, strand_, tree_mgr_, tcp_groups_, socks5_udp_mgr_,
                                              ipv6_egress_, decision_log_.get(), ipv6_block_,
-                                             ipv6_proxy_, &tcp_limiter_);
+                                             ipv6_proxy_, &tcp_limiter_, &dns_resolver_);
         auto provider = [h = hook_.get()]() { return h->status_snapshot(); };
         projection_.set_hook_status_provider(provider);
         process_svc_.set_hook_status_provider(provider);
@@ -191,6 +193,7 @@ app::app(const cli_options& opts, HINSTANCE hinstance)
             if (wd_network_v6_) wd_network_v6_->on_decided(port, v);
         });
         wd_socket_->set_ipv6_egress(&ipv6_egress_);
+        wd_socket_->set_ipv6_dns_redirect(redirect_port_v6_ != 0);
         PC_LOG_INFO("IPv6 mode: {}", ipv6_mode_name());
         wd_socket_udp_  = std::make_unique<windivert_socket_udp>(ioc_, strand_, tree_mgr_.tree(),
                                                                   tree_mgr_.rules(), *udp_port_tracker_,
@@ -210,6 +213,7 @@ app::app(const cli_options& opts, HINSTANCE hinstance)
             wd_network_udp_->set_ipv6_block(&ipv6_block_);
             wd_network_udp_->set_ipv6_proxy(&ipv6_proxy_);
             wd_network_udp_->set_ipv6_egress(&ipv6_egress_);
+            wd_network_udp_->set_dns_resolver(&dns_resolver_);
         }
         wd_socket_udp_->set_decision_listener([this](uint16_t port) {
             if (wd_network_udp_) wd_network_udp_->release(port);
@@ -370,6 +374,29 @@ nlohmann::json app::traffic_stats() const {
     }
     // DNS proxy: off / starting / running / stopping / failed (+ reason).
     j["dns"] = dns_mgr_.status().to_json();
+    const auto dns_res = dns_resolver_.stats();
+    j["dns_resolver"] = {
+        {"cache_entries",       dns_res.cache_entries},
+        {"cache_capacity",      dns_res.cache_capacity},
+        {"cache_peak",          dns_res.cache_peak},
+        {"cache_hits",          dns_res.cache_hits},
+        {"cache_misses",        dns_res.cache_misses},
+        {"cache_evictions",     dns_res.cache_evictions},
+        {"proxied_udp",         dns_res.proxied_udp},
+        {"proxied_tcp",         dns_res.proxied_tcp},
+        {"bypassed",            dns_res.bypassed},
+        {"blocked_aaaa",        dns_res.blocked_aaaa},
+        {"failed",              dns_res.failed},
+        {"tcp_fallbacks",       dns_res.tcp_fallbacks},
+        {"pending",             dns_res.pending},
+        {"max_pending",         dns_res.max_pending},
+        {"pending_peak",        dns_res.pending_peak},
+        {"dropped_pending_cap", dns_res.dropped_pending_cap},
+        {"tcp_active",          dns_res.tcp_active},
+        {"max_tcp",             dns_res.max_tcp},
+        {"tcp_peak",            dns_res.tcp_peak},
+        {"dropped_tcp_cap",     dns_res.dropped_tcp_cap},
+    };
     // The interception actually running; the config value applies on restart.
     {
         std::scoped_lock lk(engine_status_mu_);
@@ -490,6 +517,19 @@ nlohmann::json app::traffic_stats() const {
             {"dropped_pending_cap", dns_s.dropped_pending_cap},
             {"dropped_tcp_cap",     dns_s.dropped_tcp_cap},
         };
+        limits["dns_resolver"] = {
+            {"cache_entries",       dns_res.cache_entries},
+            {"cache_capacity",      dns_res.cache_capacity},
+            {"cache_peak",          dns_res.cache_peak},
+            {"pending",             dns_res.pending},
+            {"max_pending",         dns_res.max_pending},
+            {"pending_peak",        dns_res.pending_peak},
+            {"dropped_pending_cap", dns_res.dropped_pending_cap},
+            {"tcp_active",          dns_res.tcp_active},
+            {"max_tcp",             dns_res.max_tcp},
+            {"tcp_peak",            dns_res.tcp_peak},
+            {"dropped_tcp_cap",     dns_res.dropped_tcp_cap},
+        };
         if (hook_ && j["interception"].contains("hook")) {
             const auto& hs = j["interception"]["hook"];
             limits["hook"] = {
@@ -586,6 +626,8 @@ void app::wire_observers() {
             if (gui_) gui_->set_close_to_tray(cfg.ui.close_to_tray);
             const auto ep = pick_proxy_endpoint(cfg);
             dns_mgr_.request(cfg.dns, ep.host, ep.port, {ep.user, ep.password});
+            dns_resolver_.set_bypass_suffixes(cfg.dns.bypass_suffixes);
+            dns_resolver_.on_config_changed(/*clear_cache=*/true);
         });
 }
 
@@ -682,6 +724,7 @@ void app::start_servers_and_workers() {
         const auto ep = pick_proxy_endpoint(cfg);
         dns_mgr_.request(cfg.dns, ep.host, ep.port, {ep.user, ep.password});
     }
+    dns_resolver_.start();
 
     tree_mgr_.start();
 
@@ -867,7 +910,10 @@ void app::shutdown() noexcept {
     // joined below.
     socks5_udp_mgr_.stop();
     step("socks5 udp sessions stopped");
-    if (wd_network_udp_) wd_network_udp_->set_sink(nullptr);
+    if (wd_network_udp_) {
+        wd_network_udp_->set_sink(nullptr);
+        wd_network_udp_->set_dns_resolver(nullptr);
+    }
     if (udp_relay_)      udp_relay_->stop();
     step("udp relay stopped");
     if (wd_network_udp_) wd_network_udp_->stop_workers();
@@ -892,6 +938,8 @@ void app::shutdown() noexcept {
         acceptor_v6_.stop();
         step("acceptors stopped");
     }
+    dns_resolver_.stop();
+    step("dns resolver stopped");
     api_server_.stop();
     step("api server stopped");
 

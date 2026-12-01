@@ -53,4 +53,26 @@ inline bool is_local_scope_ipv6(const uint8_t* b) noexcept {
     return b[15] <= 1;
 }
 
+// True for an IPv4 destination (host byte order) whose port-53 DNS traffic
+// should be intercepted for proxied processes. Excludes loopback (127.0.0.0/8),
+// unspecified (0.0.0.0), multicast (224.0.0.0/4, incl. mDNS), and limited
+// broadcast (255.255.255.255), while allowing private LAN router DNS (RFC1918).
+inline bool is_v4_dns_interceptable(uint32_t host_ip) noexcept {
+    if (host_ip == 0 || host_ip == 0xFFFFFFFFu) return false;
+    if ((host_ip >> 24) == 127u) return false;
+    if ((host_ip >> 28) == 0xEu) return false;
+    return true;
+}
+
+// True for an IPv6 destination (16 bytes in network order) whose port-53 DNS
+// traffic should be intercepted for proxied processes. Excludes multicast
+// (ff00::/8), unspecified (::), and loopback (::1), while allowing link-local
+// (fe80::/10) and ULA (fc00::/7) router DNS servers as well as global unicast.
+inline bool is_v6_dns_interceptable(const uint8_t* b) noexcept {
+    if (b[0] == 0xff) return false;
+    for (int i = 0; i < 15; ++i)
+        if (b[i] != 0) return true;
+    return b[15] > 1;
+}
+
 } // namespace clew

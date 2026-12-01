@@ -47,6 +47,7 @@
 #include <nlohmann/json.hpp>
 
 #include "core/decision_log.hpp"
+#include "core/dns_resolver.hpp"
 #include "domain/process_tree_manager.hpp"
 #include "hook/hook_acceptor.hpp"
 #include "hook/hook_flow_table.hpp"
@@ -69,7 +70,8 @@ public:
     mode(asio::io_context& ioc, strand_type& strand, domain::process_tree_manager& tree_mgr,
          const proxy_group_table& groups, Socks5UdpManager& udp_mgr, ipv6_egress& egress,
          DecisionLog* decisions, const std::atomic<bool>& ipv6_block,
-         const std::atomic<bool>& ipv6_proxy, session_limiter* tcp_limiter = nullptr);
+         const std::atomic<bool>& ipv6_proxy, session_limiter* tcp_limiter = nullptr,
+         DnsResolver* dns_resolver = nullptr);
     ~mode();
 
     mode(const mode&) = delete;
@@ -120,6 +122,7 @@ private:
     DecisionLog* decisions_;
     const std::atomic<bool>& ipv6_block_;
     const std::atomic<bool>& ipv6_proxy_;
+    DnsResolver* dns_resolver_;
     const DWORD self_pid_;
 
     std::wstring dll_path_;

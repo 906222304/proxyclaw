@@ -120,6 +120,10 @@ public:
     // instead (so applications fall back to IPv4). Optional.
     void set_ipv6_egress(ipv6_egress* egress) { ipv6_egress_ = egress; }
 
+    // True when the [::1] IPv6 acceptor is bound so IPv6 TCP:53 can always be
+    // redirected to DnsResolver even when ipv6.mode is "block" or "direct".
+    void set_ipv6_dns_redirect(bool ready) { ipv6_dns_redirect_ = ready; }
+
     bool open() {
         // No `processId != self` clause: see the header comment.
         const char* filter =
@@ -248,6 +252,7 @@ private:
     const std::atomic<bool>* ipv6_block_{nullptr};
     const std::atomic<bool>* ipv6_proxy_{nullptr};
     ipv6_egress* ipv6_egress_{nullptr};
+    bool ipv6_dns_redirect_{false};
     ipv6_listener ipv6_listener_;
     std::atomic<uint64_t> ipv6_proxied_count_{0};
     latency_histogram decision_latency_;
@@ -501,8 +506,10 @@ private:
 
         const uint32_t dest_ip = addr.Socket.RemoteAddr[0];
         const auto dest_port = static_cast<uint16_t>(addr.Socket.RemotePort);
-        const auto exclude_reason =
-            rules_.route_reason(tree_, pid, /*is_udp=*/false, dest_ip, dest_port);
+        const bool is_dns = (dest_port == 53 && is_v4_dns_interceptable(dest_ip));
+        const auto exclude_reason = is_dns
+            ? rules_.dns_route_reason(tree_, pid, dest_ip, dest_port)
+            : rules_.route_reason(tree_, pid, /*is_udp=*/false, dest_ip, dest_port);
         if (exclude_reason != IpExcludeReason::none) {
             rec.reason = to_decision_reason(exclude_reason);
             return slot_state::direct;
@@ -517,8 +524,9 @@ private:
 
     // The verdict for an IPv6 CONNECT. Block only what would have been
     // proxied had it been IPv4: a proxied process, its rule covering TCP and
-    // this destination port, the remote not local-scope. rec.reason is
-    // ipv6_blocked (block), ipv6 (mode = direct), or why it is not proxied.
+    // this destination port, the remote not local-scope. Port-53 TCP DNS is
+    // always proxied to the IPv6 acceptor (which serves it via DnsResolver)
+    // when available, even for LAN IPv6 DNS or ipv6.mode == block.
     v6_verdict decide_v6(DWORD pid, const WINDIVERT_ADDRESS& addr, DecisionRecord& rec,
                          v6_flow& flow) {
         rec.reason = decision_reason::not_proxied;
@@ -544,10 +552,33 @@ private:
         rec.policy_id = origin.policy_id;
 
         const auto remote = ipv6_bytes_from_socket(addr.Socket.RemoteAddr);
+        const auto remote_port = static_cast<uint16_t>(addr.Socket.RemotePort);
+        if (remote_port == 53 && is_v6_dns_interceptable(remote.data())) {
+            const auto why = rules_.dns_route_reason_v6(tree_, pid, remote.data(), remote_port);
+            if (why != IpExcludeReason::none) {
+                rec.reason = to_decision_reason(why);
+                return v6_verdict::allow;
+            }
+            if (ipv6_dns_redirect_) {
+                flow.remote      = remote;
+                flow.remote_port = remote_port;
+                flow.group_id    = entry.group_id;
+                rec.verdict  = decision_verdict::proxied;
+                rec.reason   = decision_reason::none;
+                rec.group_id = entry.group_id;
+                return v6_verdict::proxy;
+            }
+            if (!ipv6_block_ || !ipv6_block_->load(std::memory_order_relaxed)) {
+                rec.reason = decision_reason::ipv6;
+                return v6_verdict::allow;
+            }
+            rec.reason = decision_reason::ipv6_blocked;
+            return v6_verdict::block;
+        }
+
         const auto why = rules_.route_reason_v6(tree_, pid, /*is_udp=*/false,
                                                 is_local_scope_ipv6(remote.data()),
-                                                remote.data(),
-                                                static_cast<uint16_t>(addr.Socket.RemotePort));
+                                                remote.data(), remote_port);
         if (why != IpExcludeReason::none) {
             rec.reason = to_decision_reason(why);
             return v6_verdict::allow;
@@ -562,7 +593,7 @@ private:
                 return v6_verdict::block;
             }
             flow.remote      = remote;
-            flow.remote_port = static_cast<uint16_t>(addr.Socket.RemotePort);
+            flow.remote_port = remote_port;
             flow.group_id    = entry.group_id;
             rec.verdict  = decision_verdict::proxied;
             rec.reason   = decision_reason::none;

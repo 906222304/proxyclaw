@@ -33,6 +33,7 @@
 #include "config/config_store.hpp"
 #include "core/decision_log.hpp"
 #include "core/dns_manager.hpp"
+#include "core/dns_resolver.hpp"
 #include "core/port_tracker.hpp"
 #include "core/syn_parker.hpp"
 #include "core/windivert_network.hpp"
@@ -150,6 +151,11 @@ private:
     // TCP relays read immutable snapshots; sync_groups() publishes whole maps.
     proxy_group_table                                 tcp_groups_;
     std::mutex                                        groups_sync_mu_;
+    std::atomic<bool>                                 ipv6_block_{true};
+    std::atomic<bool>                                 ipv6_proxy_{false};
+    // Shared SOCKS5 DNS resolver (v0.19 #1): declared before acceptors,
+    // WinDivert UDP, and hook::mode so it outlives every caller.
+    DnsResolver                                       dns_resolver_;
     DnsManager                                        dns_mgr_;
     ipv6_flow_table<>                                 v6_flows_;        // IPv6 TCP flows (ipv6.mode = proxy)
     ipv6_egress                                       ipv6_egress_;     // groups whose proxy cannot reach IPv6
@@ -163,8 +169,6 @@ private:
     std::unique_ptr<windivert_socket>                 wd_socket_;
     std::unique_ptr<windivert_network>                wd_network_;
     std::unique_ptr<windivert_network_v6>             wd_network_v6_;   // IPv6 TCP: gate + redirect (ipv6.mode)
-    std::atomic<bool>                                 ipv6_block_{true};
-    std::atomic<bool>                                 ipv6_proxy_{false};
 
     std::unique_ptr<UdpPortTracker>       udp_port_tracker_ = std::make_unique<UdpPortTracker>();
     UdpSessionTable                       udp_session_table_;

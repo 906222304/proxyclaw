@@ -38,6 +38,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "core/dns_resolver.hpp"
 #include "core/log.hpp"
 #include "hook/hook_udp_table.hpp"
 #include "udp/socks5_udp_codec.hpp"
@@ -55,9 +56,11 @@ public:
     static constexpr std::size_t kMaxTotalBytes   = 16u * 1024u * 1024u;
     static constexpr std::size_t kMaxPortPackets  = 256;
 
-    udp_relay(asio::io_context& ioc, Socks5UdpManager& socks5_mgr)
+    udp_relay(asio::io_context& ioc, Socks5UdpManager& socks5_mgr,
+              DnsResolver* dns_resolver = nullptr)
         : strand_(asio::make_strand(ioc))
-        , socks5_mgr_(socks5_mgr) {}
+        , socks5_mgr_(socks5_mgr)
+        , dns_resolver_(dns_resolver) {}
 
     ~udp_relay() { stop(); }
 
@@ -101,7 +104,8 @@ public:
     // Bind (or reuse) a loopback UDP relay socket for this flow. Returns the
     // loopback relay port, or 0 if stopped, at relay cap, or bind failed.
     uint16_t ensure_flow(bool ipv6, uint16_t app_port, const uint8_t* dst,
-                         uint16_t dst_port, uint32_t group_id, uint32_t pid) {
+                         uint16_t dst_port, uint32_t group_id, uint32_t pid,
+                         bool is_dns = false) {
         if (!running_.load(std::memory_order_acquire) || app_port == 0 || dst_port == 0) return 0;
 
         const udp_flow_key key = make_udp_flow_key(ipv6, app_port, dst, dst_port);
@@ -111,6 +115,7 @@ public:
             std::lock_guard lock(mu_);
             if (auto* existing = index_.find_and_touch(key, group_id, pid, now)) {
                 (*existing)->group_id.store(group_id, std::memory_order_relaxed);
+                (*existing)->is_dns.store(is_dns, std::memory_order_relaxed);
                 return (*existing)->relay_port;
             }
         }
@@ -138,7 +143,7 @@ public:
         }
 
         const uint16_t relay_port = sock.local_endpoint().port();
-        auto slot = std::make_shared<relay_slot>(std::move(sock), key, relay_port, group_id);
+        auto slot = std::make_shared<relay_slot>(std::move(sock), key, relay_port, group_id, is_dns);
 
         std::vector<std::shared_ptr<relay_slot>> evicted;
         std::vector<uint16_t> empty_ports;
@@ -151,6 +156,7 @@ public:
             }
             if (auto* existing = index_.find_and_touch(key, group_id, pid, now)) {
                 (*existing)->group_id.store(group_id, std::memory_order_relaxed);
+                (*existing)->is_dns.store(is_dns, std::memory_order_relaxed);
                 slot->close();
                 return (*existing)->relay_port;
             }
@@ -213,8 +219,9 @@ private:
     using clock = std::chrono::steady_clock;
 
     struct relay_slot {
-        relay_slot(asio::ip::udp::socket s, udp_flow_key k, uint16_t rport, uint32_t gid)
-            : sock(std::move(s)), key(k), relay_port(rport), group_id(gid) {}
+        relay_slot(asio::ip::udp::socket s, udp_flow_key k, uint16_t rport,
+                   uint32_t gid, bool dns)
+            : sock(std::move(s)), key(k), relay_port(rport), group_id(gid), is_dns(dns) {}
 
         // Only call on strand_ (or before the slot is published to index_).
         void close() {
@@ -227,6 +234,7 @@ private:
         udp_flow_key           key;
         uint16_t               relay_port{0};
         std::atomic<uint32_t>  group_id{0};
+        std::atomic<bool>      is_dns{false};
         std::atomic<bool>      closed{false};
     };
 
@@ -271,8 +279,53 @@ private:
         });
     }
 
+    // Runs on strand_: handles one DNS datagram via the shared DnsResolver
+    // (or direct UDP forward when the queried domain matches bypass_suffixes).
+    asio::awaitable<void> handle_dns_datagram(std::shared_ptr<relay_slot> slot,
+                                              uint32_t group_id,
+                                              std::vector<uint8_t> payload) {
+        if (!running_.load(std::memory_order_acquire) ||
+            slot->closed.load(std::memory_order_acquire) ||
+            !dns_resolver_) {
+            co_return;
+        }
+        DnsResolveOptions opts;
+        opts.check_bypass = true;
+        opts.strip_aaaa_when_ipv6_blocked = true;
+        opts.for_udp = true;
+
+        auto res = co_await dns_resolver_->async_resolve_wire(group_id, payload, opts);
+        std::vector<uint8_t> reply;
+        if (res.action == DnsAction::bypass) {
+            reply = co_await dns_resolver_->async_forward_udp_direct(
+                slot->key.ipv6, slot->key.dst.data(), slot->key.dst_port,
+                std::move(payload));
+        } else {
+            reply = std::move(res.wire);
+        }
+        if (reply.empty() || !running_.load(std::memory_order_acquire) ||
+            slot->closed.load(std::memory_order_acquire)) {
+            co_return;
+        }
+
+        const asio::ip::udp::endpoint app_ep(
+            slot->key.ipv6 ? asio::ip::address(asio::ip::address_v6::loopback())
+                           : asio::ip::address(asio::ip::address_v4::loopback()),
+            slot->key.app_port);
+        auto [send_ec, sent] = co_await slot->sock.async_send_to(
+            asio::buffer(reply), app_ep, asio::as_tuple(asio::use_awaitable));
+        (void)sent;
+        if (!send_ec) {
+            packets_down_.fetch_add(1, std::memory_order_relaxed);
+        } else if (running_.load(std::memory_order_acquire) &&
+                   !slot->closed.load(std::memory_order_acquire)) {
+            PC_LOG_DEBUG("[HOOK-UDP] DNS reply send to loopback:{} failed: {}",
+                         slot->key.app_port, send_ec.message());
+        }
+    }
+
     // Runs on strand_: receives raw app datagrams on loopback:R and queues
-    // them for the per-app_port SOCKS5 flush coroutine.
+    // them for the per-app_port SOCKS5 flush coroutine (or DnsResolver for :53).
     asio::awaitable<void> read_loop(std::shared_ptr<relay_slot> slot) {
         std::vector<uint8_t> buf(65536);
         auto last_touch = clock::now();
@@ -301,6 +354,16 @@ private:
                 last_touch = now;
                 std::lock_guard lock(mu_);
                 index_.lookup_inbound(slot->key, now);
+            }
+
+            if (slot->is_dns.load(std::memory_order_relaxed) && dns_resolver_) {
+                std::vector<uint8_t> payload(buf.data(), buf.data() + n);
+                const uint32_t gid = slot->group_id.load(std::memory_order_relaxed);
+                packets_up_.fetch_add(1, std::memory_order_relaxed);
+                asio::co_spawn(strand_,
+                               handle_dns_datagram(slot, gid, std::move(payload)),
+                               asio::detached);
+                continue;
             }
 
             if (queued_packets_.fetch_add(1, std::memory_order_acq_rel) >= kMaxTotalPackets) {
@@ -457,6 +520,7 @@ private:
 
     asio::strand<asio::io_context::executor_type> strand_;
     Socks5UdpManager& socks5_mgr_;
+    DnsResolver* dns_resolver_;
     std::atomic<bool> running_{false};
 
     mutable std::mutex mu_;

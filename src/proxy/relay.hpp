@@ -17,6 +17,7 @@
 #include "core/log.hpp"
 
 #include "config/proxy_host.hpp"
+#include "core/dns_resolver.hpp"
 #include "core/ipv6_flow_table.hpp"
 #include "core/port_tracker.hpp"
 #include "proxy/proxy_group_table.hpp"
@@ -95,14 +96,29 @@ relay_through_proxy(tcp::socket& client_sock, const ProxyGroupConfig& cfg, socks
                     uint16_t src_port, Release release,
                     std::chrono::steady_clock::duration setup_timeout,
                     ipv6_egress* egress = nullptr, uint32_t group_id = 0,
-                    session_limiter* limiter = nullptr)
+                    session_limiter* limiter = nullptr,
+                    DnsResolver* dns_resolver = nullptr)
 {
     auto ex = co_await asio::this_coro::executor;
 
-    // DNS redirect: TCP:53 from proxied processes goes to the configured DNS
-    // upstream (dns.upstream_host, fallback 8.8.8.8; proxy/tcp_dns_upstream.hpp).
-    // Prevents DNS pollution when Chromium's built-in resolver queries local DNS directly.
-    // The upstream is IPv4, whichever family the application used.
+    // Per-process TCP:53 goes through the shared DnsResolver when wired
+    // (v0.19 #1): handles bypass suffixes (direct TCP to orig_dest), TTL
+    // cache, instant AAAA NODATA when ipv6.mode == block, SOCKS5 UDP+TCP
+    // fallback, and fail-closed SERVFAIL.
+    if (dest.port == 53 && dns_resolver) {
+        try {
+            co_await dns_resolver->serve_tcp_dns(client_sock, group_id, dest);
+        } catch (const std::exception& e) {
+            PC_LOG_WARN("[RELAY] TCP DNS error port={} ({}:53): {}",
+                        src_port, dest_to_string(dest), e.what());
+        }
+        release();
+        PC_LOG_DEBUG("[RELAY] Closed DNS port={} ({}:53)", src_port, dest_to_string(dest));
+        co_return;
+    }
+
+    // Legacy fallback (standalone harnesses without a DnsResolver): rewrite
+    // TCP:53 destination to the configured DNS upstream (default 8.8.8.8:53).
     if (dest.port == 53) {
         const auto up = tcp_dns::current();
         const auto orig = dest_to_string(dest);
@@ -201,7 +217,8 @@ handle_connection(tcp::socket client_sock,
                   const proxy_group_table& groups,
                   std::chrono::steady_clock::duration setup_timeout = std::chrono::seconds(10),
                   session_limiter* limiter = nullptr,
-                  [[maybe_unused]] session_limiter::permit active_permit = {})
+                  [[maybe_unused]] session_limiter::permit active_permit = {},
+                  DnsResolver* dns_resolver = nullptr)
 {
     std::error_code ep_ec;
     auto ep = client_sock.remote_endpoint(ep_ec);
@@ -240,7 +257,7 @@ handle_connection(tcp::socket client_sock,
     dest.v4_host = entry.remote_addr[0];
     dest.port = entry.remote_port;
     co_await relay_through_proxy(client_sock, *cfg_opt, dest, src_port, release_slot, setup_timeout,
-                                 nullptr, 0, limiter);
+                                 nullptr, entry.group_id, limiter, dns_resolver);
 }
 
 // Handle a single redirected IPv6 connection (ipv6.mode = proxy): the flow
@@ -252,7 +269,8 @@ handle_connection_v6(tcp::socket client_sock,
                      ipv6_egress* egress = nullptr,
                      std::chrono::steady_clock::duration setup_timeout = std::chrono::seconds(10),
                      session_limiter* limiter = nullptr,
-                     [[maybe_unused]] session_limiter::permit active_permit = {})
+                     [[maybe_unused]] session_limiter::permit active_permit = {},
+                     DnsResolver* dns_resolver = nullptr)
 {
     std::error_code ep_ec;
     auto ep = client_sock.remote_endpoint(ep_ec);
@@ -281,7 +299,7 @@ handle_connection_v6(tcp::socket client_sock,
     dest.v6 = flow->remote;
     dest.port = flow->remote_port;
     co_await relay_through_proxy(client_sock, *cfg_opt, dest, src_port, release, setup_timeout,
-                                 egress, flow->group_id, limiter);
+                                 egress, flow->group_id, limiter, dns_resolver);
 }
 
 } // namespace clew

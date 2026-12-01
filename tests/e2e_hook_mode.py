@@ -280,6 +280,72 @@ def dns_lan():
 
 step("dns_lan", dns_lan)
 
+def dns_getaddrinfo():
+    # Synthetic domain answered only by mock SOCKS5 upstream -> proves real-IP
+    # resolution via proxyclaw_hook64.dll (never system OS DNS).
+    res = {}
+    unspec = socket.getaddrinfo("hook-only-via-socks.test", 80, socket.AF_UNSPEC, socket.SOCK_STREAM)
+    res["unspec"] = [[int(a[0]), a[4][0], a[4][1]] for a in unspec]
+
+    # Named service ("http") + AI_CANONNAME + TTL cache hit.
+    svc = socket.getaddrinfo("hook-only-via-socks.test", "http", socket.AF_INET, socket.SOCK_STREAM,
+                             0, socket.AI_CANONNAME)
+    res["svc"] = [[a[3], a[4][0], a[4][1]] for a in svc]
+
+    # Pure IPv6 query under default ipv6.mode == "block" -> blocked_aaaa (no leak).
+    try:
+        socket.getaddrinfo("hook-only-via-socks.test", 80, socket.AF_INET6)
+        res["v6_blocked"] = False
+    except socket.gaierror as e:
+        res["v6_blocked"] = [True, e.errno]
+
+    # Direct GetAddrInfoExW + FreeAddrInfoExW check.
+    class ADDRINFOEXW(ctypes.Structure):
+        pass
+    ADDRINFOEXW._fields_ = [
+        ("ai_flags", ctypes.c_int),
+        ("ai_family", ctypes.c_int),
+        ("ai_socktype", ctypes.c_int),
+        ("ai_protocol", ctypes.c_int),
+        ("ai_addrlen", ctypes.c_size_t),
+        ("ai_canonname", ctypes.c_wchar_p),
+        ("ai_addr", ctypes.c_void_p),
+        ("ai_blob", ctypes.c_void_p),
+        ("ai_bloblen", ctypes.c_size_t),
+        ("ai_provider", ctypes.c_void_p),
+        ("ai_next", ctypes.POINTER(ADDRINFOEXW)),
+    ]
+    ws2 = ctypes.WinDLL("ws2_32")
+    ws2.GetAddrInfoExW.argtypes = [
+        ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.POINTER(ctypes.POINTER(ADDRINFOEXW)),
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+    ]
+    ws2.GetAddrInfoExW.restype = ctypes.c_int
+    ws2.FreeAddrInfoExW.argtypes = [ctypes.POINTER(ADDRINFOEXW)]
+    ws2.FreeAddrInfoExW.restype = None
+
+    ptr = ctypes.POINTER(ADDRINFOEXW)()
+    rc = ws2.GetAddrInfoExW("hook-only-via-socks.test", "443", 12, None, None,
+                            ctypes.byref(ptr), None, None, None, None)
+    if rc == 0 and ptr:
+        raw = ctypes.string_at(ptr.contents.ai_addr, 8)
+        fam, port_net = struct.unpack("=HH", raw[:4])
+        res["exw"] = [fam, socket.inet_ntoa(raw[4:8]), socket.ntohs(port_net)]
+        ws2.FreeAddrInfoExW(ptr)
+    else:
+        res["exw"] = ["err", rc]
+
+    # Custom bypass suffix ("bypass.test") -> direct OS DNS (must not hit SOCKS5).
+    try:
+        socket.getaddrinfo("router.bypass.test", 80)
+        res["bypass_failed"] = False
+    except socket.gaierror:
+        res["bypass_failed"] = True
+    return res
+
+step("dns_getaddrinfo", dns_getaddrinfo)
+
 def child():
     r = subprocess.run([sys.argv[1], "-s", "-k", "-o", "NUL", "-w", "%{http_code}", "--noproxy", "*",
                         "--connect-timeout", "10", "-m", "20", "https://1.1.1.1/"],
@@ -287,6 +353,14 @@ def child():
     return [r.returncode, r.stdout]
 
 step("child", child)
+
+def child_dns():
+    r = subprocess.run([sys.argv[1], "-s", "--noproxy", "*",
+                        "--connect-timeout", "10", "-m", "20", "http://hook-only-via-socks.test/"],
+                       capture_output=True, text=True, timeout=40)
+    return [r.returncode, r.stdout]
+
+step("child_dns", child_dns)
 if len(sys.argv) > 3 and sys.argv[3]:
     def child32():
         r = subprocess.run([sys.argv[3], "--connect-only"],
@@ -295,6 +369,29 @@ if len(sys.argv) > 3 and sys.argv[3]:
     step("child32", child32)
 print(json.dumps(out))
 """
+
+DEAD_PROBE = r"""
+import ctypes, json, socket, time
+
+k32 = ctypes.windll.kernel32
+k32.GetModuleHandleW.restype = ctypes.c_void_p
+deadline = time.time() + 20
+while time.time() < deadline and not k32.GetModuleHandleW("proxyclaw_hook64.dll"):
+    time.sleep(0.2)
+injected = bool(k32.GetModuleHandleW("proxyclaw_hook64.dll"))
+resolved = False
+err = 0
+try:
+    socket.getaddrinfo("one.one.one.one", 80, socket.AF_INET)
+    resolved = True
+except socket.gaierror as e:
+    err = int(e.errno or 0)
+print(json.dumps({"injected": injected, "resolved": resolved, "errno": err}))
+"""
+
+SYNTH_DOMAIN = "hook-only-via-socks.test"
+SYNTH_IP = "198.51.100.42"
+BYPASS_DOMAIN = "router.bypass.test"
 
 RULE = {
     "id": "e2e_hook",
@@ -324,6 +421,20 @@ RULE32 = {
                    "exclude_ports": []},
 }
 
+RULE_DEAD = {
+    "id": "e2e_hook_dead",
+    "name": "e2e hook dead proxy",
+    "enabled": True,
+    "process_name": "pc_hook_dead.exe",
+    "cmdline_pattern": "",
+    "image_path_pattern": "",
+    "hack_tree": False,
+    "protocol": "tcp",
+    "proxy_group_id": 1,
+    "dst_filter": {"include_cidrs": [], "exclude_cidrs": [], "include_ports": [],
+                   "exclude_ports": []},
+}
+
 
 def main() -> int:
     ap = argparse.ArgumentParser()
@@ -344,17 +455,24 @@ def main() -> int:
         print(f"FAIL: proxyclaw_hook32.dll missing next to {exe}")
         return 1
     work = pathlib.Path(tempfile.mkdtemp(prefix="pc_e2e_hook_"))
-    socks = Socks5Server()
+    socks = Socks5Server(
+        dns_overrides={SYNTH_DOMAIN: SYNTH_IP},
+        http_mocks={(SYNTH_IP, 80): b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK"},
+    )
     token = secrets.token_hex(32)
     config = {
         "version": 2,
         "default_proxy": {"type": "socks5", "host": "127.0.0.1", "port": socks.port},
-        "proxy_groups": [{"id": 0, "name": "default", "host": "127.0.0.1", "port": socks.port,
-                          "type": "socks5", "test_url": "http://1.1.1.1/"}],
-        "next_group_id": 1,
-        "auto_rules": [RULE, RULE32],
+        "proxy_groups": [
+            {"id": 0, "name": "default", "host": "127.0.0.1", "port": socks.port,
+             "type": "socks5", "test_url": "http://1.1.1.1/"},
+            {"id": 1, "name": "dead", "host": "127.0.0.1", "port": 1,
+             "type": "socks5", "test_url": "http://1.1.1.1/"},
+        ],
+        "next_group_id": 2,
+        "auto_rules": [RULE, RULE32, RULE_DEAD],
         "log_level": "debug",
-        "dns": {"enabled": False},
+        "dns": {"enabled": False, "bypass_suffixes": ["bypass.test"]},
         "interception": {"mode": "hook"},
     }
     cfg_path = work / "proxyclaw.json"
@@ -362,9 +480,13 @@ def main() -> int:
 
     script = work / "hook_probe.py"
     script.write_text(PROBE, encoding="utf-8")
+    dead_script = work / "hook_dead_probe.py"
+    dead_script.write_text(DEAD_PROBE, encoding="utf-8")
     py_dir = pathlib.Path(sys.executable).resolve().parent
     app = py_dir / RULE["process_name"]
     shutil.copy2(sys.executable, app)
+    dead_app = py_dir / RULE_DEAD["process_name"]
+    shutil.copy2(sys.executable, dead_app)
     child = work / "pc_hook_child.exe"      # matched only through the tree
     shutil.copy2(SYSTEM_CURL, child)
     stranger = work / "pc_hook_none.exe"    # matched by nothing
@@ -423,6 +545,7 @@ def main() -> int:
 
         socks.take()
         socks.take_udp()
+        socks.take_dns_qnames()
         cmd_args = [str(app), str(script), str(child), token]
         if probe32_cross:
             cmd_args.append(str(probe32_cross))
@@ -430,6 +553,7 @@ def main() -> int:
         time.sleep(0.5)
         seen = set(socks.take())
         seen_udp = set(socks.take_udp())
+        seen_qnames = socks.take_dns_qnames()
         try:
             out = json.loads(res.stdout.strip().splitlines()[-1])
         except Exception:  # noqa: BLE001
@@ -497,10 +621,27 @@ def main() -> int:
               and dns_lan.get("tcp_a", [False, -1, 0])[2] >= 1
               and ("8.8.8.8", 53) in seen_udp,
               {"dns_lan": dns_lan, "seen_udp": sorted(seen_udp)})
+        dns_gai = out.get("dns_getaddrinfo") or {}
+        synth_a_queries = [q for q in seen_qnames if q == (SYNTH_DOMAIN, 1)]
+        bypass_queries = [q for q in seen_qnames if q[0] == BYPASS_DOMAIN]
+        check("Hook getaddrinfo / GetAddrInfoW / GetAddrInfoExW real-IP + cache + AAAA block + bypass",
+              isinstance(dns_gai, dict)
+              and dns_gai.get("unspec") == [[2, SYNTH_IP, 80]]
+              and dns_gai.get("svc") == [[SYNTH_DOMAIN, SYNTH_IP, 80]]
+              and isinstance(dns_gai.get("v6_blocked"), list) and dns_gai["v6_blocked"][0] is True
+              and dns_gai.get("exw") == [2, SYNTH_IP, 443]
+              and dns_gai.get("bypass_failed") is True
+              and len(synth_a_queries) == 1
+              and len(bypass_queries) == 0,
+              {"dns_gai": dns_gai, "seen_qnames": seen_qnames})
         child_out = out.get("child")
         check("child injected before its first connect",
               isinstance(child_out, list) and child_out[0] == 0 and ("1.1.1.1", 443) in seen,
               child_out)
+        child_dns_out = out.get("child_dns")
+        check("child curl resolves synthetic domain via Hook DNS and fetches HTTP via SOCKS5",
+              child_dns_out == [0, "OK"] and (SYNTH_IP, 80) in seen,
+              {"child_dns": child_dns_out, "seen": sorted(seen)})
         if probe32_cross:
             check("x64 -> 32-bit (WOW64) child injected before its first connect",
                   out.get("child32") == 0 and ("1.0.0.1", 80) in seen,
@@ -508,10 +649,14 @@ def main() -> int:
 
         if probe32_app and probe32_child:
             socks.take()
-            res32 = subprocess.run([str(probe32_app), "--child", str(probe32_child)],
-                                   capture_output=True, text=True, timeout=60)
+            socks.take_dns_qnames()
+            res32 = subprocess.run(
+                [str(probe32_app), "--child", str(probe32_child), "--resolve", SYNTH_DOMAIN],
+                capture_output=True, text=True, timeout=60,
+            )
             time.sleep(0.5)
             seen32 = set(socks.take())
+            seen32_qnames = socks.take_dns_qnames()
             try:
                 out32 = json.loads(res32.stdout.strip().splitlines()[-1])
             except Exception:  # noqa: BLE001
@@ -522,32 +667,59 @@ def main() -> int:
                   and out32.get("peer") == "1.1.1.1:80" and out32.get("http") is True
                   and ("1.1.1.1", 80) in seen32,
                   {"out32": out32, "seen32": sorted(seen32)})
+            check("32-bit (WOW64) getaddrinfo & GetAddrInfoExW resolve real IP from shared cache",
+                  out32.get("dns_ip") == SYNTH_IP and out32.get("dns_ex_ip") == SYNTH_IP
+                  and len(seen32_qnames) == 0,
+                  {"out32": out32, "seen32_qnames": seen32_qnames})
             check("32-bit -> 32-bit child injected before its first connect",
                   out32.get("child_rc") == 0 and ("1.0.0.1", 80) in seen32,
                   {"out32": out32, "seen32": sorted(seen32)})
+
+        # Dead proxy group: proxied process getaddrinfo must fail closed (never leak to OS DNS).
+        dead_res = subprocess.run([str(dead_app), str(dead_script)],
+                                  capture_output=True, text=True, timeout=60)
+        try:
+            dead_out = json.loads(dead_res.stdout.strip().splitlines()[-1])
+        except Exception:  # noqa: BLE001
+            dead_out = {}
+            print(f"dead probe rc={dead_res.returncode} stdout={dead_res.stdout!r} stderr={dead_res.stderr[-400:]!r}")
+        check("dead proxy group getaddrinfo fails closed without leaking to OS DNS",
+              dead_out.get("injected") is True and dead_out.get("resolved") is False
+              and dead_out.get("errno", 0) != 0,
+              dead_out)
 
         socks.take()
         res = subprocess.run([str(stranger), "-s", "-o", os.devnull, "-w", "%{http_code}",
                               "--noproxy", "*", "--connect-timeout", "10", "-m", "20",
                               "http://1.1.1.1/"], capture_output=True, text=True)
+        res_stranger_dns = subprocess.run([str(stranger), "-s", "-o", os.devnull,
+                                           "--noproxy", "*", "--connect-timeout", "5", "-m", "10",
+                                           f"http://{SYNTH_DOMAIN}/"], capture_output=True, text=True)
         time.sleep(0.5)
-        check("unmatched process direct",
-              res.returncode == 0 and ("1.1.1.1", 80) not in set(socks.take()),
-              f"rc={res.returncode} http={res.stdout}")
+        check("unmatched process direct (IP connect direct & synthetic domain unresolved)",
+              res.returncode == 0 and res_stranger_dns.returncode != 0
+              and ("1.1.1.1", 80) not in set(socks.take()),
+              f"ip_rc={res.returncode} http={res.stdout} synth_rc={res_stranger_dns.returncode}")
 
         stats_end = api_get("/stats", token)
         hook = stats_end.get("interception", {}).get("hook", {})
         dr = stats_end.get("dns_resolver") or {}
         skip_reasons = hook.get("skip_reasons") or {}
-        check("stats: injected, children, skip_reasons, UDP, and dns_resolver counted",
-              hook.get("injected", 0) >= 1 and hook.get("children_injected", 0) >= 1
-              and hook.get("proxied", 0) >= 3
+        check("stats: injected, children, skip_reasons, UDP, Hook DNS, and dns_resolver counted",
+              hook.get("injected", 0) >= 2 and hook.get("children_injected", 0) >= 2
+              and hook.get("proxied", 0) >= 4
               and hook.get("udp_proxied", 0) >= 3
               and hook.get("udp_packets_up", 0) >= 3
               and hook.get("udp_packets_down", 0) >= 3
-              and dr.get("proxied_udp", 0) >= 1
-              and dr.get("cache_hits", 0) >= 1
-              and dr.get("blocked_aaaa", 0) >= 1
+              and hook.get("dns_pipe_requests", 0) >= 5
+              and hook.get("dns_pipe_rejected", 0) == 0
+              and hook.get("dns_resolve_proxied", 0) >= 4
+              and hook.get("dns_resolve_bypass", 0) >= 1
+              and hook.get("dns_resolve_failed", 0) >= 1
+              and dr.get("proxied_udp", 0) >= 2
+              and dr.get("cache_hits", 0) >= 3
+              and dr.get("blocked_aaaa", 0) >= 2
+              and dr.get("bypassed", 0) >= 1
               and set(skip_reasons.keys()) == {"wow64", "restricted", "signed_only", "open_failed", "failed"},
               {"hook": hook, "dns_resolver": dr})
     finally:
@@ -563,6 +735,7 @@ def main() -> int:
                      if "HOOK" in l or "RELAY" in l or "SOCKS5" in l or "DNS" in l or "[E]" in l]
             print("\n".join(lines[-80:]))
         app.unlink(missing_ok=True)
+        dead_app.unlink(missing_ok=True)
         if not args.keep:
             shutil.rmtree(work, ignore_errors=True)
 

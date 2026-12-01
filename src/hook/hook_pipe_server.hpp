@@ -25,6 +25,7 @@
 #include <functional>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -33,19 +34,28 @@
 
 namespace clew::hook {
 
-class pipe_server {
+template <typename Req, typename Rep>
+class basic_pipe_server {
 public:
-    using handler = std::function<reply(const request&, DWORD client_pid)>;
+    using handler = std::function<Rep(const Req&, DWORD client_pid)>;
     static constexpr DWORD kDefaultIoTimeoutMs = 1000;
 
-    explicit pipe_server(handler h, std::wstring pipe_name = kPipeName,
-                         DWORD io_timeout_ms = kDefaultIoTimeoutMs)
+    static const wchar_t* default_pipe_name() noexcept {
+        if constexpr (std::is_same_v<Req, dns_request>) {
+            return kDnsPipeName;
+        } else {
+            return kPipeName;
+        }
+    }
+
+    explicit basic_pipe_server(handler h, std::wstring pipe_name = default_pipe_name(),
+                               DWORD io_timeout_ms = kDefaultIoTimeoutMs)
         : handler_(std::move(h)), pipe_name_(std::move(pipe_name)),
           io_timeout_ms_(io_timeout_ms) {}
-    ~pipe_server() { stop(); }
+    ~basic_pipe_server() { stop(); }
 
-    pipe_server(const pipe_server&) = delete;
-    pipe_server& operator=(const pipe_server&) = delete;
+    basic_pipe_server(const basic_pipe_server&) = delete;
+    basic_pipe_server& operator=(const basic_pipe_server&) = delete;
 
     bool start(int threads = 4) {
         stop_event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -60,7 +70,7 @@ public:
         // squatting on it) makes start fail instead of sharing the pipe.
         HANDLE first = create_instance(true);
         if (first == INVALID_HANDLE_VALUE) {
-            PC_LOG_ERROR("[HOOK-PIPE] cannot create {}: {}", "proxyclaw-hook-v1", GetLastError());
+            PC_LOG_ERROR("[HOOK-PIPE] cannot create {}: {}", pipe_label(), GetLastError());
             return false;
         }
         running_ = true;
@@ -70,7 +80,7 @@ public:
             if (h == INVALID_HANDLE_VALUE) break;
             threads_.emplace_back([this, h] { serve(h); });
         }
-        PC_LOG_INFO("[HOOK-PIPE] listening ({} instances)", threads_.size());
+        PC_LOG_INFO("[HOOK-PIPE] {} listening ({} instances)", pipe_label(), threads_.size());
         return true;
     }
 
@@ -89,12 +99,22 @@ public:
     uint64_t rejected() const { return rejected_.load(); }
 
 private:
+    std::string pipe_label() const {
+        std::string out;
+        out.reserve(pipe_name_.size());
+        for (wchar_t ch : pipe_name_) {
+            out.push_back((ch >= 0x20 && ch < 0x7F) ? static_cast<char>(ch) : '?');
+        }
+        return out;
+    }
+
     HANDLE create_instance(bool first) {
         SECURITY_ATTRIBUTES sa{sizeof(sa), sd_, FALSE};
         return CreateNamedPipeW(pipe_name_.c_str(),
             PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | (first ? FILE_FLAG_FIRST_PIPE_INSTANCE : 0),
             PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-            PIPE_UNLIMITED_INSTANCES, sizeof(reply), sizeof(request), 0, &sa);
+            PIPE_UNLIMITED_INSTANCES, static_cast<DWORD>(sizeof(Rep)),
+            static_cast<DWORD>(sizeof(Req)), 0, &sa);
     }
 
     // Wait for one overlapped operation, or for stop. False on stop, error or
@@ -130,10 +150,10 @@ private:
     }
 
     void answer(HANDLE pipe, OVERLAPPED& ov) {
-        request req{};
+        Req req{};
         DWORD bytes = 0;
         ResetEvent(ov.hEvent);
-        bool ok = ReadFile(pipe, &req, sizeof(req), &bytes, &ov) != FALSE;
+        bool ok = ReadFile(pipe, &req, static_cast<DWORD>(sizeof(req)), &bytes, &ov) != FALSE;
         if (!ok && GetLastError() == ERROR_IO_PENDING) ok = wait_io(pipe, ov, io_timeout_ms_, bytes);
         if (!ok || bytes != sizeof(req) || req.magic != kMagic || req.version != kVersion) {
             rejected_.fetch_add(1);
@@ -145,16 +165,16 @@ private:
             return;
         }
         requests_.fetch_add(1);
-        reply rep{};
+        Rep rep{};
         try {
             rep = handler_(req, client);
         } catch (const std::exception& e) {
             PC_LOG_WARN("[HOOK-PIPE] handler failed: {}", e.what());
-            rep = reply{};
+            rep = Rep{};
         }
         rep.magic = kMagic;
         ResetEvent(ov.hEvent);
-        ok = WriteFile(pipe, &rep, sizeof(rep), &bytes, &ov) != FALSE;
+        ok = WriteFile(pipe, &rep, static_cast<DWORD>(sizeof(rep)), &bytes, &ov) != FALSE;
         if (!ok && GetLastError() == ERROR_IO_PENDING) ok = wait_io(pipe, ov, io_timeout_ms_, bytes);
         // DisconnectNamedPipe discards unread reply bytes, while synchronous
         // FlushFileBuffers would block forever on a stalled client (and hang
@@ -185,5 +205,8 @@ private:
     std::atomic<uint64_t> requests_{0};
     std::atomic<uint64_t> rejected_{0};
 };
+
+using pipe_server     = basic_pipe_server<request, reply>;
+using dns_pipe_server = basic_pipe_server<dns_request, dns_reply>;
 
 } // namespace clew::hook

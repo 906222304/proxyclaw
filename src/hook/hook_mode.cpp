@@ -1,5 +1,6 @@
 #include "hook/hook_mode.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstring>
 #include <future>
@@ -14,8 +15,11 @@ namespace clew::hook {
 
 namespace {
 
-constexpr auto kSweepPeriod     = std::chrono::seconds(1);
-constexpr auto kDecisionTimeout = std::chrono::seconds(2);
+constexpr auto  kSweepPeriod         = std::chrono::seconds(1);
+constexpr auto  kDecisionTimeout     = std::chrono::seconds(2);
+constexpr DWORD kDnsResolveTimeoutMs = 5500;
+constexpr DWORD kDnsPipeIoTimeoutMs  = 2000;
+constexpr int   kDnsPipeThreads      = 16;
 
 uint32_t v4_host_order(const uint8_t* b) {
     return (uint32_t{b[0]} << 24) | (uint32_t{b[1]} << 16) | (uint32_t{b[2]} << 8) | b[3];
@@ -35,6 +39,15 @@ reply make_reply(verdict v, uint16_t port = 0, uint32_t error = 0) {
     r.verdict = static_cast<uint32_t>(v);
     r.relay_port = port;
     r.error = error;
+    return r;
+}
+
+dns_reply make_dns_reply(verdict v, uint32_t error = 0, uint8_t rcode = 0) {
+    dns_reply r{};
+    r.magic = kMagic;
+    r.verdict = static_cast<uint32_t>(v);
+    r.error = error;
+    r.rcode = rcode;
     return r;
 }
 
@@ -105,6 +118,23 @@ bool mode::start(const std::filesystem::path& dll64, const std::filesystem::path
         return false;
     }
 
+    dns_stop_event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    dns_pipe_ = std::make_unique<dns_pipe_server>(
+        [this](const dns_request& req, DWORD pid) { return on_dns_request(req, pid); },
+        kDnsPipeName, kDnsPipeIoTimeoutMs);
+    if (!dns_stop_event_ || !dns_pipe_->start(kDnsPipeThreads)) {
+        if (dns_pipe_) { dns_pipe_->stop(); dns_pipe_.reset(); }
+        if (dns_stop_event_) { CloseHandle(dns_stop_event_); dns_stop_event_ = nullptr; }
+        pipe_->stop();
+        pipe_.reset();
+        udp_relay_.stop();
+        acceptor_v4_.stop();
+        acceptor_v6_.stop();
+        port_v4_.store(0, std::memory_order_relaxed);
+        port_v6_.store(0, std::memory_order_relaxed);
+        return false;
+    }
+
     running_ = true;
     injector_ = std::jthread([this](std::stop_token st) { injector_loop(st); });
     asio::post(strand_, [this] { schedule_sweep(); });
@@ -116,8 +146,12 @@ bool mode::start(const std::filesystem::path& dll64, const std::filesystem::path
 
 void mode::stop() {
     if (!running_.exchange(false)) return;
-    // The pipe first: nothing new gets decided while the rest goes down.
+    // Wake any in-flight DNS pipe lookups before joining the pipe threads.
+    if (dns_stop_event_) SetEvent(dns_stop_event_);
+    // The pipes first: nothing new gets decided while the rest goes down.
     if (pipe_) pipe_->stop();
+    if (dns_pipe_) dns_pipe_->stop();
+    if (dns_stop_event_) { CloseHandle(dns_stop_event_); dns_stop_event_ = nullptr; }
     asio::post(strand_, [this] { sweep_timer_.cancel(); });
     if (injector_.joinable()) {
         injector_.request_stop();
@@ -128,9 +162,10 @@ void mode::stop() {
     acceptor_v4_.stop();
     acceptor_v6_.stop();
     PC_LOG_INFO("[HOOK] stopped (proxy={} direct={} block={} udp_proxy={} udp_direct={} "
-                "udp_block={} injected={} children={})",
+                "udp_block={} dns_proxy={} dns_bypass={} dns_failed={} injected={} children={})",
                 n_proxy_.load(), n_direct_.load(), n_block_.load(),
                 n_udp_proxy_.load(), n_udp_direct_.load(), n_udp_block_.load(),
+                n_dns_proxied_.load(), n_dns_bypass_.load(), n_dns_failed_.load(),
                 n_inject_ok_.load(), n_child_inject_.load());
 }
 
@@ -165,8 +200,146 @@ reply mode::on_request(const request& req, DWORD client_pid) {
     return fut.get();
 }
 
+dns_reply mode::on_dns_request(const dns_request& req, DWORD client_pid) {
+    if (!running_ || !dns_resolver_) return make_dns_reply(verdict::direct);
+    if (static_cast<msg_type>(req.type) != msg_type::resolve_host) {
+        return make_dns_reply(verdict::direct);
+    }
+    if (req.host_len == 0 || req.host_len > kMaxDnsHostLen) {
+        return make_dns_reply(verdict::direct);
+    }
+    const bool want_v4 = (req.flags & kDnsWantV4) != 0;
+    const bool want_v6 = (req.flags & kDnsWantV6) != 0;
+    if (!want_v4 && !want_v6) return make_dns_reply(verdict::direct);
+
+    std::string host(req.host, req.host_len);
+    if (host.find('\0') != std::string::npos) return make_dns_reply(verdict::direct);
+
+    // Quick strand check: only proxied processes get proxied DNS resolution.
+    auto pid_done = std::make_shared<std::promise<dns_pid_decision>>();
+    auto pid_fut = pid_done->get_future();
+    asio::post(strand_, [this, client_pid, pid_done] {
+        try {
+            pid_done->set_value(classify_dns_pid(client_pid));
+        } catch (...) {
+            pid_done->set_value(dns_pid_decision{});
+        }
+    });
+    if (pid_fut.wait_for(kDecisionTimeout) != std::future_status::ready) {
+        n_timeout_.fetch_add(1);
+        PC_LOG_WARN("[HOOK-DNS] PID {} classify timed out: direct", client_pid);
+        return make_dns_reply(verdict::direct);
+    }
+    const dns_pid_decision dec = pid_fut.get();
+    if (!dec.proxied) {
+        n_dns_direct_.fetch_add(1);
+        return make_dns_reply(verdict::direct);
+    }
+
+    // Built-in LAN / single-label / custom bypass suffixes resolve via OS DNS.
+    if (dns_resolver_->check_bypass_and_count(host)) {
+        n_dns_bypass_.fetch_add(1);
+        return make_dns_reply(verdict::direct);
+    }
+
+    // Malformed DNS wire name (e.g., empty label ".." or >63-byte label): let
+    // Winsock return its native validation error directly.
+    if (dns_wire::build_query(host, dns_wire::kTypeA).empty()) {
+        n_dns_direct_.fetch_add(1);
+        return make_dns_reply(verdict::direct);
+    }
+
+    struct dns_wait_state {
+        HANDLE event{nullptr};
+        DnsHostResult result;
+        std::atomic<bool> completed{false};
+        dns_wait_state() : event(CreateEventW(nullptr, TRUE, FALSE, nullptr)) {}
+        ~dns_wait_state() { if (event) CloseHandle(event); }
+    };
+    auto wait_st = std::make_shared<dns_wait_state>();
+    if (!wait_st->event || !dns_stop_event_) return make_dns_reply(verdict::direct);
+
+    asio::co_spawn(
+        ioc_,
+        dns_resolver_->async_resolve_host(dec.group_id, host, want_v4, want_v6,
+                                          /*check_bypass=*/false),
+        [wait_st](std::exception_ptr ep, DnsHostResult r) {
+            if (!ep) wait_st->result = std::move(r);
+            wait_st->completed.store(true, std::memory_order_release);
+            if (wait_st->event) SetEvent(wait_st->event);
+        });
+
+    HANDLE events[2] = {wait_st->event, dns_stop_event_};
+    const DWORD w = WaitForMultipleObjects(2, events, FALSE, kDnsResolveTimeoutMs);
+    if (w == WAIT_OBJECT_0 + 1) {
+        // ProxyClaw is shutting down -> fail open so app does not hang.
+        return make_dns_reply(verdict::direct);
+    }
+    if (w != WAIT_OBJECT_0 || !wait_st->completed.load(std::memory_order_acquire)) {
+        n_dns_failed_.fetch_add(1);
+        PC_LOG_WARN("[HOOK-DNS] PID {} resolve '{}' timed out (fail-closed)", client_pid, host);
+        return make_dns_reply(verdict::block, WSATRY_AGAIN, 2);
+    }
+
+    const DnsHostResult& res = wait_st->result;
+    if (res.action == DnsAction::bypass) {
+        n_dns_bypass_.fetch_add(1);
+        return make_dns_reply(verdict::direct);
+    }
+    if (res.action == DnsAction::failed) {
+        n_dns_failed_.fetch_add(1);
+        return make_dns_reply(verdict::block, WSATRY_AGAIN, res.rcode);
+    }
+    if (res.action == DnsAction::blocked_aaaa) {
+        n_dns_proxied_.fetch_add(1);
+        return make_dns_reply(verdict::block, WSANO_DATA, 0);
+    }
+    if (res.rcode == 3) {
+        n_dns_proxied_.fetch_add(1);
+        return make_dns_reply(verdict::block, WSAHOST_NOT_FOUND, 3);
+    }
+    if (res.rcode != 0) {
+        n_dns_failed_.fetch_add(1);
+        return make_dns_reply(verdict::block, WSATRY_AGAIN, res.rcode);
+    }
+    if (res.ipv4_host.empty() && res.ipv6.empty()) {
+        n_dns_proxied_.fetch_add(1);
+        return make_dns_reply(verdict::block, WSANO_DATA, 0);
+    }
+
+    dns_reply rep = make_dns_reply(verdict::proxy, 0, 0);
+    const size_t n4 = (std::min)(res.ipv4_host.size(), static_cast<size_t>(kMaxDnsV4Addrs));
+    for (size_t i = 0; i < n4; ++i) {
+        const uint32_t net = htonl(res.ipv4_host[i]);
+        std::memcpy(rep.v4[i], &net, 4);
+    }
+    rep.v4_count = static_cast<uint8_t>(n4);
+
+    const size_t n6 = (std::min)(res.ipv6.size(), static_cast<size_t>(kMaxDnsV6Addrs));
+    for (size_t i = 0; i < n6; ++i) {
+        std::memcpy(rep.v6[i], res.ipv6[i].data(), 16);
+    }
+    rep.v6_count = static_cast<uint8_t>(n6);
+
+    n_dns_proxied_.fetch_add(1);
+    PC_LOG_DEBUG("[HOOK-DNS] PID={} group={} '{}' -> {} v4, {} v6",
+                 client_pid, dec.group_id, host, n4, n6);
+    return rep;
+}
+
 // ---------------------------------------------------------------------------
 // Strand side.
+
+mode::dns_pid_decision mode::classify_dns_pid(DWORD pid) {
+    if (pid == 0 || pid == self_pid_) return {};
+    if (!tree_mgr_.resolve_pid_now(pid)) return {};
+    const auto& tree = tree_mgr_.tree();
+    const uint32_t idx = tree.find_by_pid(pid);
+    if (idx == INVALID_IDX) return {};
+    const auto& entry = tree.at(idx);
+    if (!entry.alive || !entry.is_proxied()) return {};
+    return dns_pid_decision{true, entry.group_id};
+}
 
 reply mode::decide_connect(const request& req, DWORD pid) {
     DecisionRecord rec;
@@ -538,12 +711,18 @@ nlohmann::json mode::stats() const {
         {"wow64_enabled", !dll32_path_.empty()},
         {"pipe_requests", pipe_ ? pipe_->requests() : 0},
         {"pipe_rejected", pipe_ ? pipe_->rejected() : 0},
+        {"dns_pipe_requests", dns_pipe_ ? dns_pipe_->requests() : 0},
+        {"dns_pipe_rejected", dns_pipe_ ? dns_pipe_->rejected() : 0},
         {"proxied", n_proxy_.load()},
         {"direct", n_direct_.load()},
         {"blocked", n_block_.load()},
         {"udp_proxied", n_udp_proxy_.load()},
         {"udp_direct", n_udp_direct_.load()},
         {"udp_blocked", n_udp_block_.load()},
+        {"dns_resolve_proxied", n_dns_proxied_.load()},
+        {"dns_resolve_bypass", n_dns_bypass_.load()},
+        {"dns_resolve_direct", n_dns_direct_.load()},
+        {"dns_resolve_failed", n_dns_failed_.load()},
         {"udp_relays_active", udp_relay_.active_relays()},
         {"udp_relays_max", udp_relay_.max_relays()},
         {"udp_relays_cap_rejected", udp_relay_.cap_rejected()},

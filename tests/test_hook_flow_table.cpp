@@ -82,6 +82,12 @@ static void wire_layout() {
     CHECK(offsetof(clew::hook::reply, relay_port) == 8);
     CHECK(static_cast<uint32_t>(clew::hook::msg_type::udp_send) == 4);
     CHECK(static_cast<uint32_t>(clew::hook::msg_type::udp_close) == 5);
+    CHECK(static_cast<uint32_t>(clew::hook::msg_type::resolve_host) == 6);
+    CHECK(sizeof(clew::hook::dns_request) == 276);
+    CHECK(sizeof(clew::hook::dns_reply) == 336);
+    CHECK(offsetof(clew::hook::dns_request, host) == 20);
+    CHECK(offsetof(clew::hook::dns_reply, v4) == 16);
+    CHECK(offsetof(clew::hook::dns_reply, v6) == 80);
 }
 
 static void child_survives_inflight_sweep() {

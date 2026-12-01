@@ -512,6 +512,9 @@ void process_tree_manager::schedule_rundown_grace(std::chrono::milliseconds dela
                         "(attempts={})", live, missing, tree_.alive_count(), rundown_attempts_);
         }
         tree_ready_ = true;
+        // Deliver the verified complete tree to any already-connected UI
+        // (guards against an early `ready` handshake or reload racing rundown).
+        notify_tree_changed("rundown_verified", push_urgency::immediate);
     }));
 }
 

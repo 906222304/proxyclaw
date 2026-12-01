@@ -6,46 +6,64 @@
 
 ---
 
-## 1. 双击没反应 / UAC 没弹
+## 1. 双击没反应 / UAC 没弹 / 打开页面提示 404
 
-**症状**：双击 `proxyclaw.exe` 黑框闪一下就没了，或者根本没反应。
+**症状**：双击 `proxyclaw.exe` 黑框闪一下就没了，或者窗口打开后显示 `HTTP ERROR 404` / 空白页。
 
 **可能的原因**：
 
 1. **当前账户不是管理员**：ProxyClaw 不能 RunAs 切换权限，必须当前账户本身有 admin 权限。Win+R 输 `whoami /groups | findstr "S-1-5-32-544"` 确认。
-2. **缺少 WebView2 Runtime**：Win10 / Win11 自带，但精简版系统或离线环境可能缺。装 [Evergreen Standalone Installer](https://developer.microsoft.com/microsoft-edge/webview2/) 即可。v0.13.1 起窗口创建失败时会弹出一个对话框，给出可在浏览器中打开的界面地址；代理一直运行到关闭该对话框为止（之前会在一小时后自动退出）。
-3. **UAC 被组策略禁用**：检查本机安全策略或域策略里的 UAC 配置，尤其是管理员批准模式相关策略。
+2. **缺少 WebView2 Runtime**：Win10 / Win11 自带，但精简版系统或离线环境可能缺。装 [Evergreen Standalone Installer](https://developer.microsoft.com/microsoft-edge/webview2/) 即可。窗口创建失败时会弹出对话框给出浏览器访问地址，代理保持运行直到关闭该对话框。
+3. **只拷走了 `proxyclaw.exe`、没带 `frontend/dist`**：解压后的 `frontend/dist` 目录必须和 `proxyclaw.exe` 在一起（绿色便携包请完整解压）。v0.18.1 起全面支持中文及任意 Unicode 安装路径；如遇旧版本在中文路径下 404，请升级到 v0.18.1+。
+4. **UAC 被组策略禁用**：检查本机安全策略或域策略里的 UAC 配置，尤其是管理员批准模式相关策略。
 
-**排查**：右键 `proxyclaw.exe` → "以管理员身份运行"，看是否还是闪退。如果还闪退，去 `事件查看器` → `Windows 日志 → 应用程序`，看最近的 Application Error 条目，里面有崩溃模块名。
+**排查**：右键 `proxyclaw.exe` →「以管理员身份运行」，看是否还是闪退。如仍闪退，打开「事件查看器 → Windows 日志 → 应用程序」查看最近的 Application Error 崩溃模块。
 
 ## 2. UI 起来了但代理不生效
 
-**症状**：UI 正常，加了规则，但目标 app 流量还是直连。
+**症状**：UI 正常，加了规则，但目标应用流量还是直连。
 
 **排查顺序**：
 
-1. **规则开关打开了吗**：新建规则默认是 OFF，要手动打开开关。Rules 页能看到状态。
-2. **SOCKS5 后端能用吗**：proxy group 支持测速，那个像刷新的小按钮。失败时会写明卡在哪一步：“连接代理失败”说明代理没开或地址端口不对；“SOCKS5 握手失败”多半是代理要求认证或不是 SOCKS5（ProxyClaw 只支持无认证的 SOCKS5，保存代理组时会拒绝 HTTP 类型和用户名/密码）；“代理连接目标失败”说明代理本身能连，但它连不上测试网址。
+1. **规则开关打开了吗**：新建规则默认关闭，需在「规则」页打开开关。
+2. **SOCKS5 后端能用吗**：在「代理」页点击测速按钮。失败会写明卡在哪一步：
+   - **连接代理失败**：代理未启动或 `host:port` 错误；
+   - **SOCKS5 握手 / 认证失败**：上游不是 SOCKS5，或需要用户名/密码认证——v0.17 起支持 **SOCKS5 RFC 1929 用户名/密码认证**，请在代理组编辑对话框填写 `user` / `password`（注意 HTTP 代理上游仍不支持，保存时会返回 400）；
+   - **代理连接目标失败**：代理本身可达，但无法访问测试网址。
 3. **进程命中但流量不走代理**：
-   - 检查 `Protocol` 字段——如果设了只 TCP，UDP 流量不会走代理；想全代理就选 Both。
-   - 是否在访问内网/loopback。按设计 `default_exclude_cidrs` 排除了 127/8 + 10/8 + 172.16/12 + 192.168/16 + 169.254/16，访问这些范围不会走代理（避免本地服务被代理坏掉）。要让某段内网走代理需手动改这个字段。
-4. **短命进程（git / curl / gh）时灵时不灵**：v0.10 之前这类进程的第一条连接基本都漏（进程启动后 150ms 就连出去了，而 ETW 通知晚 1–2 秒）。v0.10 起 SOCKET 层会同步补进程树，NETWORK 层把连接的第一个 SYN 扣住等判定（"SYN 停车"）。看 `GET http://127.0.0.1:18080/api/stats` 里的 `tcp_syn_parking`（v0.10.2 起 API 需要会话凭证：用 `PROXYCLAW_API_TOKEN=<至少 32 位随机串>` 并带上 `--dev-hooks` 参数启动 ProxyClaw（v0.13.1 起正式版只在有 `--dev-hooks` 时读取该变量），再执行 `curl -H "X-ProxyClaw-Token: <同一串>" http://127.0.0.1:18080/api/stats`）：
-   - `parking.released_by_watchdog` 和 `socket.late_rejected_proxied` 持续增长 = 判定来不及，代理漏了。把 `log_level` 改成 `debug`，看 `[SYN-PARK] watchdog released` 前后的 `[TreeMgr] Sync-resolved … in Nus` 耗时。
-   - `parking.pool_in_use` 在没有新连接时不回到 0 = 池泄漏，请带日志反馈。
-   - 怀疑是停车本身把连接搞坏了：在 `proxyclaw.json` 里加 `"tcp_syn_parking": { "enabled": false }` 后重启，回到旧行为（会重新漏短命进程，但排除了新代码）。日志里会有 `[SYN-PARK] disabled by config`。
+   - 检查规则的 `Protocol`（TCP / UDP / Both）。注意自 v0.19 起，即使规则仅勾了 `TCP`，被代理进程直发的 **UDP:53 / TCP:53 DNS 查询**也会自动走该进程所属代理组防污染；其他非 53 端口 UDP 流量仍按规则协议控制。
+   - 检查是否访问了内网 / 回环地址：`default_exclude_cidrs` 默认排除 `127.0.0.0/8`、`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`、`169.254.0.0/16` 以及 IPv6 本地地址（`::1`、`fe80::/10`、`fc00::/7`）。在「网络」页选中连接查看「代理 · 规则」列即可看到每条连接的精确判定原因（如 `规则排除`、`默认内网直连`、`IPv6 已阻断`）。
+4. **短命进程（`git` / `curl` / `gh`）偶尔漏代理**：WinDivert 模式下默认启用 TCP SYN 停车（`tcp_syn_parking`）与 UDP 首包停车（`udp_first_packet`）。在「设置 → 引擎状态」或一键导出诊断包中查看 `tcp_syn_parking` 与 `decisions`：
+   - `parking.released_by_watchdog` 持续增长表示判定来不及，可把 `log_level` 调到 `debug` 观察 `[TreeMgr] Sync-resolved` 耗时；
+   - 如怀疑停车引起兼容性问题，可在 `proxyclaw.json` 中临时配置 `"tcp_syn_parking": { "enabled": false }` 后重启排查。
+5. **IPv6 导致连接超时或走直连**：默认 `ipv6.mode` 为 `block`（被代理进程的非本地 IPv6 流量立即回 RST / 丢弃，且对其 `AAAA` DNS 查询返回空应答以快速回落 IPv4）。若你的 SOCKS5 上游支持 IPv6 出口，可在设置中改为 `proxy` 并点击代理组 IPv6 探测；上游无 IPv6 出口时会自动在 5 分钟内回落为 `block` 避免卡顿。
 
-## 3. WinDivert64.sys 升级时锁住
+## 3. Hook 模式（无驱动模式）相关问题（v0.17+）
 
-**症状**：解压新版本 zip 时报错"文件被占用，无法替换 `WinDivert64.sys`"。
+如果不便加载内核驱动 WinDivert（例如受反作弊、企业终端策略或禁用驱动签名环境限制），可在「设置 → 拦截模式」切到 **Hook 模式**（需重启生效），全程不加载 `WinDivert64.sys`。
 
-**原因**：driver 是内核服务（service name = `WinDivert`），即使 `proxyclaw.exe` 退出，service 在某些路径下不会立刻 stop（崩溃退出 / 安装包替换时序），文件就被锁住。
+**常见现象与排查**：
 
-**处理流程**：
+1. **某进程无法被 Hook（显示跳过或未注入）**：打开「设置 → 引擎状态」查看 Hook 跳过分类计数，或在「网络」页进程旁查看跳过提示：
+   - **沙盒跳过（`restricted`）**：AppContainer / 低完整性进程（部分浏览器渲染进程、UWP 沙盒）无法从外部注入用户态 DLL；
+   - **仅签名跳过（`signed_only`）**：启用了 `ProcessSignaturePolicy`（Microsoft / Store Signed Only）或 PPL 保护的进程会拒绝加载未签名 DLL；
+   - **32 位进程（WOW64）**：v0.17 起已通过 `proxyclaw_hook32.dll` 原生支持 32 位进程与子进程链（请确认便携包目录下同时存在 `proxyclaw_hook64.dll` 与 `proxyclaw_hook32.dll`）；
+   - **注入失败（`failed` / `open_failed`）**：常见于杀软拦截 `CreateRemoteThread` 或 `LoadLibraryW`，可将 ProxyClaw 目录加入白名单。
+2. **Hook 模式下的 DNS 解析（v0.19+）**：
+   - 被代理进程的 `getaddrinfo` / `GetAddrInfoW` / `GetAddrInfoExW` 及直发 UDP/TCP:53 均通过命名管道（`\\.\pipe\proxyclaw-hook-dns-v1`）经该进程所属代理组解析真实 IP，不修改系统网卡 DNS；
+   - 内网单标签名、`.local` / `.lan` / `.home.arpa` / `.internal` / `.localdomain` 与用户自定义 `dns.bypass_suffixes` 直接走原系统解析；
+   - 上游代理不可用时，被代理进程返回解析失败以防 DNS 泄漏；宿主退出或管道不可用时自动 fail-open 恢复原解析。
+
+## 4. WinDivert64.sys 升级时被占用
+
+**症状**：解压新版本 zip 时报错「文件被占用，无法替换 `WinDivert64.sys`」。
+
+**原因**：WinDivert 是内核服务（服务名 `WinDivert`），异常退出后服务可能尚未卸载，导致文件锁住。
 
 ```mermaid
 flowchart TD
     A[解压报错: WinDivert64.sys 被占用] --> B{任务管理器看 proxyclaw.exe 在不在}
-    B -->|在| C[退出 ProxyClaw: 托盘菜单 Exit<br/>或任务管理器结束进程]
+    B -->|在| C[退出 ProxyClaw: 托盘菜单退出<br/>或任务管理器结束进程]
     C --> D[重试解压]
     D --> E{是否成功}
     E -->|是| F[完成]
@@ -56,76 +74,62 @@ flowchart TD
     I --> F
 ```
 
-**sc 命令**（管理员 PowerShell）：
+在**管理员 PowerShell** 中执行：
 
 ```powershell
 sc.exe stop WinDivert
 sc.exe delete WinDivert
 ```
 
-`sc.exe` 显式带 `.exe` 是为了避免和 PowerShell 内置的 `Set-Content` 别名冲突。`delete` 不会删 `WinDivert64.sys` 文件，只是把 service 从 SCM 里注销，下次 `proxyclaw.exe` 启动会自动重新注册。
+`sc.exe` 显式带 `.exe` 是为了避免与 PowerShell 的 `Set-Content` 别名冲突。`delete` 仅从 SCM 注销服务，不会删除磁盘文件，下次启动 `proxyclaw.exe` 会自动重新注册。
 
-## 4. DNS Proxy 开启后 DNS 解析全坏
+## 5. DNS 防污染与解析异常（v0.19 免改网卡架构）
 
-**症状**：Settings → DNS Proxy 打开后，浏览器 / 其他 app 全部 DNS 解析失败。
+v0.19 起，ProxyClaw **不再修改 Windows 网卡 DNS 配置**（不再写入 `127.0.0.2`），彻底消除了强杀残留或代理断开拖垮整机网络的问题：
 
-**怎么处理**：
+- **被代理进程自身 DNS（WinDivert & Hook 双模式默认始终开启）**：拦截被代理进程的 UDP:53 / TCP:53（及 Hook 模式的 `getaddrinfo*`），走该进程所属代理组转发至 `dns.upstream_host:53`（默认 `8.8.8.8:53`，支持 SOCKS5 UDP + 自动 TCP 回落与 TTL 缓存）。上游代理不可用时返回失败以防 DNS 泄漏，退出 ProxyClaw 即恢复直连。
+- **系统 DNS 防污染（WinDivert 模式可选开关，默认关闭）**：在「设置 → 网络 → 系统 DNS 防污染」开启后，通过 WinDivert 透明拦截 Windows `Dnscache` 服务的 UDP:53 查询（完全不改网卡配置），命中内置内网后缀或自定义 `dns.bypass_suffixes` 直接放行本地原 DNS；**上游代理不可达时自动无缝回落本地原 DNS**（设置页与引擎状态卡片会显示「回落本地」提示，代理恢复后自动切回），不会造成整机断网。
+- **内网 / 公司域名走错了代理**：在「设置 → 网络 → 系统 DNS 防污染 → 直连后缀（`dns.bypass_suffixes`）」中添加域名后缀（如 `corp.example, internal.net`，支持逗号或换行分隔），实时生效无需重启。
+- **上游 `8.8.8.8:53` 不可达**：若你的代理出口屏蔽 `8.8.8.8`，在设置中将上游改为 `1.1.1.1` 或其他可达的 IPv4 DNS 服务器。
+- **从旧版本（v0.18 及以前）升级后网卡仍残留 `127.0.0.2`**：v0.19 启动时仍会自动检测并恢复历史 `dns_state.json` 备份；若旧文件已丢失，可在「控制面板 → 网络和共享中心 → 更改适配器设置 → 网卡属性 → IPv4」手动切回「自动获得 DNS 服务器地址」。
 
-1. **正常路径**：把 Settings → DNS Proxy 关掉，ProxyClaw 会自动还原系统 DNS。
-2. **ProxyClaw 崩了来不及还原**：下次启动 ProxyClaw，它会检测到 `dns_state.json` 残留并自动还原原来的 DNS。
-3. **ProxyClaw 装不回来 / 永久不想用了**：手动重置 DNS——`控制面板 → 网络和共享中心 → 更改适配器设置 → 你的网卡右键属性 → IPv4 → 自动获取 DNS`。
+## 6. 查看日志与一键导出诊断包（v0.18+）
 
-**根本原因排查**：DNS Proxy 启动失败一般是上游不通。`Settings → DNS Proxy → upstream` 默认 `8.8.8.8:53`，如果你所在网络访问不到 8.8.8.8（很常见），改成 `1.1.1.1:53` 或者你 ISP 的 DNS。
+- **实时日志**：位于 `proxyclaw.exe` 同目录的 `proxyclaw.log`；在「设置 → 日志级别」切换到 `debug` 立即生效，无需重启。
+- **一键导出诊断包**：在「设置 → 引擎状态」点击 **导出诊断包**（`GET /api/diagnostics/export`），自动打包 `summary.json`（运行态统计、DNS/Hook/资源上限计数、进程与连接摘要）、**已自动脱敏的 `config.sanitized.json`**（SOCKS5 密码自动替换为 `[REDACTED]`）以及最新日志，适合直接附在 Issue 中排查。
 
-**被代理进程的 TCP 53 端口**（例如 Chrome 内置解析器走 TCP 查询）：不经过 DNS Proxy，而是由 TCP 中转改发到同一个 `upstream`（`dns.upstream_host:dns.upstream_port`），经该进程的代理组发出；DNS Proxy 开关不影响这一点。中转只能用 IPv4 地址，所以 upstream 填的是域名、IPv6、`127.x` 或 `0.0.0.0` 时，会退回 `8.8.8.8:53` 并在日志里写一条警告。v0.13.1 之前这里固定是 `8.8.8.8:53`，改 upstream 不起作用。
-
-## 5. 看日志
-
-**位置**：和 `proxyclaw.exe` 同目录的 `proxyclaw.log`。
-
-**调级别**：Settings → Log Level → 选 `debug`（默认 `info`）。改了立刻生效，不用重启。
-
-**常见报错**：
+**常见日志关键词**：
 
 | 关键词 | 含义 | 通常原因 |
 |---|---|---|
-| `WinDivertOpen failed` | driver 开不了 | 没用 admin 跑、driver 没装好 |
-| `socks5 handshake failed` | 上游 SOCKS5 连不上 | 后端 host:port 错 / 后端没启动 / 防火墙拦 |
-| `bind 18080 failed` | API 端口被占 | 已经有一个 ProxyClaw 在跑、或别的程序占了 18080 |
-| `ETW session creation failed` | 进程监控起不来 | 没用 admin 跑、或者另一个 ETW session 同名冲突（罕见） |
+| `WinDivertOpen failed` | 驱动打开失败 | 未以管理员运行、驱动被安全软件拦截或可改用 Hook 模式 |
+| `socks5 handshake failed` / `auth failed` | 上游 SOCKS5 连接或认证失败 | 代理地址端口错误、未启动、或用户名密码不匹配 |
+| `bind 18080 failed` | 管理 API 端口被占用 | 已有另一个 ProxyClaw 实例运行，或其他程序占用 `18080` |
+| `ETW session creation failed` | 进程监控启动失败 | 权限不足，或同名 ETW 会话冲突 |
+| `Upstream proxy unreachable; system DNS failing open` | 系统 DNS 已自动回落本地 | 默认代理组暂时离线，本地 DNS 接管避免断网，代理恢复后自动恢复 |
 
-## 6. 想反馈但不知道贴什么
+## 7. 反馈问题时建议提供
 
-最有用的报告内容：
+1. 点击「设置 → 引擎状态 → **导出诊断包**」获取脱敏 ZIP（已包含版本、统计、脱敏配置与日志，先切到 `debug` 级别复现一次效果最好）；
+2. 操作系统版本（Win10 / Win11 及内部版本号）与拦截模式（WinDivert / Hook）；
+3. 具体复现步骤及是否稳定复现。
 
-1. ProxyClaw 版本（左下角能看到）
-2. 操作系统版本（Win10 / Win11，build 号最好）
-3. 操作步骤——具体到点了哪个按钮、加了什么规则
-4. `proxyclaw.log` 最后 200 行（先把 log_level 改成 debug 再复现一次）
-5. 是否能稳定复现
+[在 GitHub 提交 Issue](https://github.com/906222304/proxyclaw/issues/new)。
 
-[在 GitHub 提 Issue](https://github.com/906222304/proxyclaw/issues/new)。
+## 8. 无法开启「登录 Windows 后自动启动」
 
-## 7. 无法开启“登录 Windows 后自动启动”
+**症状**：设置页该开关灰掉，提示当前目录普通用户可写；或已有任务旁显示黄色提权风险警告。
 
-**症状**：设置页里该开关是灰色的，或点了提示“当前文件夹普通用户可以修改……”；或者已经开着，但出现黄色警告“已有的开机启动任务……存在提权风险”。
-
-**原因**：开机自启通过计划任务以管理员权限、**不弹 UAC** 地启动 ProxyClaw。如果 `proxyclaw.exe` 所在的文件夹（或其中的 DLL、`frontend` 界面文件，或上级目录）普通权限的程序也能修改，任何在你账户下运行的程序都可以替换这些文件，下次登录时就悄悄获得管理员权限。v0.13.1 起，只有当这些位置只能被 Administrators / SYSTEM / TrustedInstaller 修改时才允许开启（`下载`、`桌面`、`D:\工具` 这类文件夹通常不满足）。
+**原因**：开机自启通过计划任务以管理员权限免 UAC 启动。如果安装目录（或其中的 DLL、`frontend/dist`、上级目录）允许普通权限修改，任意普通程序都能替换文件实现静默提权。因此仅当目录与文件仅限 `Administrators` / `SYSTEM` / `TrustedInstaller` 写入时才允许开启（`下载`、`桌面`、`D:\工具` 通常不满足）。
 
 **解决**：
+1. 用管理员权限将整个 ProxyClaw 目录移到 `C:\Program Files\ProxyClaw`；
+2. 从新位置启动后重新开启该开关（已有旧任务先关再开即可重建）。
 
-1. 用管理员权限把整个 ProxyClaw 文件夹移到 `C:\Program Files\ProxyClaw`（Program Files 默认只有管理员能写）。
-2. 从新位置启动 ProxyClaw，再打开该开关。旧的任务若仍指向原位置，先关闭再打开一次即可重建。
-3. 自己指定的文件夹也可以，但要求文件夹和其中文件的所有者是 Administrators（或 SYSTEM / TrustedInstaller），且普通用户只有读取/执行权限。警告下方会写明具体是哪个文件或目录、哪个账户有写权限。
+## 9. 环境变量 `PROXYCLAW_DEV_URL` / `PROXYCLAW_API_TOKEN` / `WEBVIEW2_*` 不生效
 
-升级前就注册过、指向不安全位置的任务不会被自动删除，但设置页和 `proxyclaw.log` 会给出警告，建议尽快按上面的方法处理。
+正式版（Release 构建）默认忽略并清除上述开发/测试环境变量，防止低权限进程通过 HKCU 环境变量劫持管理员权限的 WebView2 窗口或预设 API 凭证。开发或运行自动化测试时，在**管理员命令行**显式传入 `--dev-hooks` 即可启用（例如 `proxyclaw.exe --dev-hooks`）。Debug 构建默认启用。
 
-## 8. 环境变量 PROXYCLAW_DEV_URL / PROXYCLAW_API_TOKEN / WEBVIEW2_* 不生效
+## 10. 控制台模式
 
-v0.13.1 起正式版（Release 构建）默认**忽略**这些开发/测试用的环境变量，并在启动时把它们从进程环境中移除（日志里会有 `Ignoring environment variable …`）。原因：用户级环境变量不需要管理员权限就能修改，而 ProxyClaw 以管理员权限运行——这些变量能把会话凭证发给任意网页、预先指定 API 凭证，或给内嵌浏览器打开调试端口。
-
-开发或跑测试时，在**以管理员权限启动的命令行**里加上 `--dev-hooks` 参数即可恢复原来的行为，例如：`proxyclaw.exe --dev-hooks`。Debug 构建始终启用。
-
-## 9. 控制台模式
-
-没有窗口时（控制台构建，或 Debug 构建的控制台）ProxyClaw 会一直运行，直到按 Ctrl+C 或关闭控制台窗口；退出时会先恢复 DNS 设置再关闭 WinDivert。之前的版本会在一小时后自动退出。
+无窗口运行时（控制台构建或 Debug 构建），ProxyClaw 会持续运行直到按 `Ctrl+C` 或关闭控制台窗口，退出时按顺序安全卸载拦截层（WinDivert `Shutdown → join → Close` 或 Hook 管道停止）。

@@ -5,13 +5,13 @@ Contributor-facing technical overview. For the end-user intro see [README.md](..
 ## Tech Stack
 
 - **Language**: C++23 (concepts, C++20 coroutines for relay, `using enum`, fold expressions)
-- **Build**: CMake + pinned dependencies (`scripts/prepare_release_deps.py`)
-- **Core deps**: WinDivert (kernel traffic intercept), Microsoft Detours (optional user-mode hook DLL), WebView2 (embedded browser UI)
-- **Backend libs** (pinned, checksum-verified): `quill` (logging), `nlohmann-json`, `cpp-httplib`, `asio` (standalone)
-- **Frontend**: React 19 + TypeScript + Vite 7 + Tailwind CSS 4; TanStack Query (all server state: polling via `refetchInterval`, push writes into the cache), TanStack Virtual (process tree + network table), Radix primitives, CodeMirror 6 (JSON-only, lazy-loaded)
+- **Build**: CMake + `vcpkg.json` manifest (header-only C++ libs) + SHA256-verified SDKs (`scripts/prepare_release_deps.py`) + `pyproject.toml` (Python test/build deps)
+- **Core deps**: WinDivert (kernel traffic intercept), Microsoft Detours (optional user-mode x64 + x86 WOW64 hook DLLs), WebView2 (embedded browser UI)
+- **Backend libs** (pinned via `vcpkg.json`): `quill` (logging), `nlohmann-json`, `cpp-httplib`, `asio` (standalone)
+- **Frontend**: React 19 + TypeScript + Vite 7 + Tailwind CSS 4; TanStack Query (all server state: polling via `refetchInterval`, push writes into the cache), TanStack Virtual (process tree + network table), Radix primitives, CodeMirror 6 (JSON-only, lazy-loaded); out-of-tree generated `build/generated/frontend/version.ts` with tracked `version.fallback.ts`
 - **IPC**: HTTP API for CRUD + WebView2 in-process PostMessage for backend → frontend push (replaces the previous SSE channel)
 - **Config**: JSON (`proxyclaw.json`)
-- **Target**: Windows 10 2004+ / 11 (requires `SetInterfaceDnsSettings`), administrator privileges
+- **Target**: Windows 10 2004+ / 11 (UTF-8 `activeCodePage` manifest for arbitrary Unicode install paths), administrator privileges
 
 ## Project Structure
 
@@ -35,18 +35,19 @@ src/
 
   config/
     types.hpp                    - All data types: AutoRule, ProxyGroup, DnsConfig, ConfigV2
-    config_manager.hpp           - JSON config persistence (proxyclaw.json)
+    config_manager.hpp           - JSON config persistence (proxyclaw.json) + legacy dns.mode migration
     config_change_tag.hpp        - observer dispatch tag enum
     config_store.{hpp,cpp}       - thin wrapper: mutate(fn, tag) + observer fanout
 
   domain/                        - strand-bound application kernel
     strand_bound.hpp                 - concept-constrained query/command template
     tree_change_receiver.hpp         - listener interface (on_tree_changed / on_process_exit)
-    process_tree_manager.{hpp,cpp}   - owns flat_tree + rule_engine + ETW driver
+    process_tree_manager.{hpp,cpp}   - owns flat_tree + rule_engine + ETW driver + process_info_cache
 
-  services/                      - 8 application services (HTTP-facing logic)
-    config_service / connection_service / group_service / icon_service /
-    process_tree_service / rule_service / shell_service / stats_service
+  services/                      - 10 application services (HTTP-facing logic)
+    autostart_service / config_service / connection_service / diagnostics_service /
+    group_service / icon_service / process_tree_service / rule_service /
+    shell_service / stats_service
 
   projection/                    - state holders bridging domain → transport / UI
     process_projection.{hpp,cpp}     - tree_change_receiver: maintains atomic snapshot
@@ -71,30 +72,38 @@ src/
     log.hpp                          - quill wrapper, PC_LOG_* macros + runtime set_log_level
     scoped_exit.hpp                  - unique_handle (Win32 HANDLE RAII) + scoped_exit<F>
     string_hash.hpp                  - transparent string_hash + string_map<V> alias
+    latency_histogram.hpp            - lock-free log2 latency histogram for perf baselines (v0.18)
     port_tracker.hpp                 - atomic array[65536]: per local port, a four-state word {state|gen|pool idx} + timestamps + entry
     decision_log.hpp                 - per-connection decision record: bounded seqlock ring of 64-byte POD records + per-port index (v0.14)
     syn_parker.hpp                   - SYN parking: bounded packet pool + injector thread (release / watchdog sweep)
     windivert_socket.hpp             - TCP SOCKET SNIFF: CONNECT -> one published decision (proxied/direct), CLOSE -> slot cleanup
     windivert_network.hpp            - TCP NETWORK reflection: parks undecided SYNs, reflects proxied flows
     windivert_network_v6.hpp         - IPv6 TCP gate + reflection (ipv6.mode = block / proxy)
-    dns_forwarder.hpp                - UDP DNS listener, forwards via SOCKS5 UDP ASSOCIATE with DNS-over-TCP fallback
-    dns_manager.hpp                  - dns_forwarder background lifecycle + system DNS state
-    system_dns.hpp                   - Win32 SetInterfaceDnsSettings + dns_state.json persist
+    dns_wire.hpp / dns_cache.hpp /
+    dns_policy.hpp / dns_resolver.hpp - shared adapter-free SOCKS5 DNS engine (TTL LRU cache, UDP + TCP fallback, bypass policy, v0.19)
+    dns_manager.hpp / system_dns_observer.hpp - transparent WinDivert Dnscache orchestration + legacy dns_state.json recovery
+    system_dns.hpp                   - SCM Dnscache PID query + legacy dns_state.json restore helper
+    dns_forwarder.hpp                - standalone loopback harness forwarder
 
   hook/                          - optional user-mode hook interception host (interception.mode = "hook")
-    hook_protocol.hpp                - 40 B request / 16 B reply named-pipe wire format
-    hook_pipe_server.hpp             - overlapped control pipe server (\\.\pipe\proxyclaw-hook-v1)
-    hook_mode.{hpp,cpp}              - strand decision handler + 1 s injection sweep
-    hook_inject_tracker.hpp          - generation-tagged (pid, psn) injection tracker
-    hook_injector.hpp                - CreateRemoteThread + LoadLibraryW injector + eligibility checks
+    hook_protocol.hpp                - ABI-identical x86/x64 named-pipe wire format (control + UDP + DNS resolve_host)
+    hook_pipe_server.hpp             - templated overlapped pipe server (control + dedicated DNS pipe)
+    hook_mode.{hpp,cpp}              - strand decision handler + DNS pipe handler + 1 s injection sweep
+    hook_inject_tracker.hpp          - generation-tagged (pid, psn) injection tracker + skip/failure breakdown
+    hook_injector.hpp                - x64 & WOW64 x86 injector (CreateRemoteThread + LoadLibraryW) + eligibility checks
     hook_flow_table.hpp              - pending (family, src_port) -> destination flows
-    hook_acceptor.hpp                - local IPv4/IPv6 relay listeners
+    hook_acceptor.hpp                - local IPv4/IPv6 TCP relay listeners
+    hook_udp_relay.hpp               - local loopback UDP relay for hooked processes (v0.17) + UDP:53 DnsResolver routing (v0.19)
 
-  hook_dll/                      - injected x64 DLL (proxyclaw_hook64.dll, Microsoft Detours)
-    hook_dll.cpp / hook_dll.def      - hooks connect/WSAConnect/ConnectEx/getpeername/closesocket/CreateProcessInternalW
+  hook_dll/                      - injected x64 & x86 DLLs (proxyclaw_hook64.dll / proxyclaw_hook32.dll, Microsoft Detours)
+    hook_dll.cpp / hook_dll*.def     - hooks TCP (connect/WSAConnect/ConnectEx/getpeername/closesocket),
+                                       UDP (sendto/WSASendTo/WSASend/recvfrom/WSARecvFrom),
+                                       DNS (getaddrinfo/GetAddrInfoW/GetAddrInfoExW + FreeAddrInfo*),
+                                       and child inheritance (CreateProcessInternalW)
 
   process/                       - process discovery + tree
     flat_tree.hpp                    - vector<process_entry> + LC-RS indices, O(1) PID lookup
+    process_info_cache.hpp           - bounded (pid, psn) metadata cache (image path, cmdline, PFN, v0.18)
     etw_consumer.hpp                 - ETW real-time ProcessStart / ProcessStop consumer
     tcp_table.hpp / udp_table.hpp    - OS connection table queries
 
@@ -106,9 +115,9 @@ src/
                                        config change; UDP workers read it lock-free
 
   proxy/                         - TCP relay
-    acceptor.hpp                     - Asio TCP acceptor, spawns relay coroutines
-    relay.hpp                        - C++20 coroutine bidirectional pipe + SOCKS5 handshake
-    socks5_async.hpp                 - Async SOCKS5 handshake coroutine
+    acceptor.hpp                     - Asio TCP acceptor, spawns relay coroutines (with explicit connection cap)
+    relay.hpp                        - C++20 coroutine bidirectional pipe + SOCKS5 handshake + TCP:53 rewrite
+    socks5_async.hpp / socks5_auth.hpp - Async SOCKS5 handshake coroutine + RFC 1929 username/password auth (v0.17)
     ipv6_egress.hpp                  - per-group IPv6 egress failure tracking (5 min IPv4 fallback)
 
   udp/                           - UDP relay (mirrors TCP, per-app-port sessions)
@@ -130,8 +139,9 @@ tests/
   proxy_health_harness.cpp,
   dns_forwarder_harness.cpp          - loopback integration hosts, driven by run_proxy_health_tests.py
                                        and run_dns_network_tests.py in CI
-  e2e_rule_policy.py                 - real-WinDivert rule / IPv6 / UDP / speed-test e2e (CI, admin)
-  e2e_hook_mode.py                   - real hook-mode DLL injection e2e (CI, admin)
+  hook32_probe.cpp                   - 32-bit WOW64 e2e probe (TCP/UDP/getaddrinfo/GetAddrInfoExW)
+  e2e_rule_policy.py                 - real-WinDivert rule / IPv6 / UDP / per-process DNS / speed-test e2e (CI, admin)
+  e2e_hook_mode.py                   - real hook-mode DLL injection e2e (x64 + WOW64 x86 + UDP + getaddrinfo, CI, admin)
   e2e_api_test.py                    - management API e2e against the packaged exe (CI, admin):
                                        stats/tables, icon 200/204/400, rule + group CRUD, exit routing
                                        of fresh probe processes, hijack/batch notify, config observers,
@@ -321,10 +331,14 @@ proportional fix.
 
 An alternative to the WinDivert layers, chosen at startup (`src/hook/`, `src/hook_dll/`). None of the WinDivert handles is opened.
 
-- `proxyclaw_hook64.dll` (x64, Microsoft Detours) patches `ws2_32!connect`, `WSAConnect`, the `ConnectEx` body (found through `WSAIoctl`; detoured in place, so a pointer cached before injection is covered too), `getpeername`, `closesocket` and `kernelbase!CreateProcessInternalW`.
-- Per TCP connect the DLL binds the socket if needed, then makes one `CallNamedPipeW` transaction on `\\.\pipe\proxyclaw-hook-v1` (`hook_protocol.hpp`: 40-byte request, 16-byte reply). The host (`hook::pipe_server`) takes the PID from `GetNamedPipeClientProcessId`, hops onto the strand and decides with the same tree, rules and IPv6 mode as `windivert_socket::decide`. For `proxy` it publishes `(family, source port) → destination, group` in `hook::flow_table` before replying; the DLL then connects to `hook::acceptor` (127.0.0.1 / [::1]), which takes the flow and runs `relay_through_proxy`. No answer within 2 s, no pipe, any error: the original connect runs unchanged.
-- Getting the DLL in: a 1 s strand sweep hands the live proxied `(pid, psn)` set to an injector thread (`CreateRemoteThread` + `LoadLibraryW`). A child created by an injected process is created suspended; the DLL asks the host (`msg_type::child`, which resolves the child into the tree) and adds itself to the child's imports with `DetourUpdateProcessWithDll` before resuming it.
-- Skipped: WOW64 processes, AppContainer / below-medium integrity, and Microsoft/Store-signed-only mitigation (the loader would refuse the DLL, or a child would fail to start). UDP is not hooked.
+- **`proxyclaw_hook64.dll` (x64) & `proxyclaw_hook32.dll` (x86 / WOW64, v0.17)** built from the same Microsoft Detours source patch:
+  - **TCP**: `ws2_32!connect`, `WSAConnect`, `ConnectEx` (detoured in place via `WSAIoctl`, covering cached pointers), `getpeername`, `closesocket`;
+  - **UDP (v0.17)**: `sendto`, `WSASendTo`, `WSASend`, `recvfrom`, `WSARecvFrom` redirected through the host's local loopback `hook::udp_relay` (per-app-port SOCKS5 UDP ASSOCIATE sessions, and since v0.19 port-53 DNS datagrams routed directly through `DnsResolver`);
+  - **DNS real-IP resolution (v0.19)**: `getaddrinfo`, `GetAddrInfoW`, `GetAddrInfoExW`, and `freeaddrinfo` / `FreeAddrInfoW` / `FreeAddrInfoExW` / `FreeAddrInfoEx` (in an isolated Detours transaction with pointer deduplication for MSVC `/OPT:ICF`) resolved via the dedicated named pipe `\\.\pipe\proxyclaw-hook-dns-v1` (16-thread server, ABI-identical x86/x64 `dns_request` / `dns_reply`) using the process's proxy group and shared `DnsResolver` TTL cache; bypass suffixes stay on OS resolution, upstream outages fail closed to prevent leaks, and host-offline/pipe errors fail open;
+  - **Child inheritance**: `kernelbase!CreateProcessInternalW` creates child processes suspended, queries the host (`msg_type::child`) so the child is inserted into the tree, and injects the matching x64 or x86 DLL via `DetourUpdateProcessWithDll` before resuming.
+- Per TCP connect / UDP bind the DLL makes one `CallNamedPipeW` transaction on `\\.\pipe\proxyclaw-hook-v1` (`hook_protocol.hpp`). The host (`hook::pipe_server`) takes the PID from `GetNamedPipeClientProcessId`, hops onto the strand and decides with the same tree, rules and IPv6 mode as `windivert_socket::decide`. For `proxy` it publishes `(family, source port) → destination, group` in `hook::flow_table` before replying; the DLL then connects to `hook::acceptor` (127.0.0.1 / [::1]), which takes the flow and runs `relay_through_proxy`. No answer within 2 s, no pipe, any error: the original call runs unchanged.
+- Getting the DLL in: a 1 s strand sweep hands the live proxied `(pid, psn)` set to an injector thread (`CreateRemoteThread` + `LoadLibraryW`, selecting `proxyclaw_hook32.dll` for WOW64 targets via `IsWow64Process2`).
+- Skipped & reported in `/api/stats` (`interception.hook.skip_reasons`, v0.17): AppContainer / below-medium integrity (`restricted`), Microsoft/Store-signed-only mitigation (`signed_only`), `OpenProcess` failure (`open_failed`), and injection failure (`failed`).
 - Decision records are written as for the driver path, so the network view keeps its reasons.
 
 ### TCP SYN parking (v0.10)
@@ -506,35 +520,48 @@ The HTTP handler `process_handlers.cpp::handle_hijack` / `handle_unhijack` no lo
 
 ### Multi-proxy routing via proxy groups
 
-- `ProxyGroup`: named proxy config with auto-increment `uint32_t id` (0 = default group)
+- `ProxyGroup`: named proxy config with auto-increment `uint32_t id` (0 = default group), optional SOCKS5 RFC 1929 `user` / `password` credentials (v0.17; sanitized to `[REDACTED]` in diagnostic exports)
 - `AutoRule.proxy_group_id` references a group
-- Relay coroutine reads group config from a shared map to determine SOCKS5 target
+- Relay coroutine reads group config from a shared map (`proxy_group_table`) to determine SOCKS5 target and credentials
 
 ### UDP interception (mirrors TCP, per-port sessions)
 
 - Same dual-layer architecture as TCP: `windivert_socket_udp` + `windivert_network_udp`. The NETWORK filter is `udp and outbound and !loopback` (an IPv6 datagram whose port is proxied, whose rule covers the destination port and whose destination is not local-scope follows `ipv6.mode`: `proxy` hands it to the relay as SOCKS5 UDP with ATYP 4, `block` drops it; otherwise it passes unchanged); a SOCKET CONNECT to a real IPv6 remote is counted (`ipv6_unmanaged`) and records an IPv6 decision, never a `PortTracker` port decision, while BIND stays a per-port decision because a dual-stack socket bound on the IPv6 layer can still send IPv4.
-- First-packet parking (v0.11): `UdpPortTracker` slots are empty / direct / proxied. The SOCKET layer writes direct or proxied for every BIND it sees (its own process included) and clears on CLOSE, then calls `windivert_network_udp::release(port)`. A NETWORK worker that meets an empty slot parks the datagram (`udp_first_packet_parker`, 1024 total / 64 per port, decision re-checked under the lock so none is stranded); release sends it per the decision; a watchdog sends anything older than `udp_first_packet.watchdog_ms` (default 20) direct and pins the port direct. Config `udp_first_packet.enabled=false` restores the old behavior. Slots are per address family (two arrays, IPv4 and IPv6): an event decides the family of its layer (an IPv6-layer CONNECT to an IPv4-mapped remote decides IPv4), a datagram follows its own family's slot and, while that is empty, the other family's (a dual-stack socket's BIND is on the IPv6 layer), and a CLOSE clears the other family's slot only when the same PID wrote it.
+- First-packet parking (v0.11): `UdpPortTracker` slots are `empty` / `direct` / `proxied` / `dns_only` (v0.19: proxied process whose rule covers TCP only — port-53 DNS datagrams still route through `DnsResolver`, all other UDP passes direct) / `system_dns` (v0.19: `svchost (Dnscache)` UDP:53 intercepted transparently when System DNS Anti-Pollution is enabled). The SOCKET layer writes a decision for every BIND it sees (its own process included) and clears on CLOSE, then calls `windivert_network_udp::release(port)`. A NETWORK worker that meets an empty slot parks the datagram (`udp_first_packet_parker`, 1024 total / 64 per port, decision re-checked under the lock so none is stranded); release sends it per the decision; a watchdog sends anything older than `udp_first_packet.watchdog_ms` (default 20) direct and pins the port direct. Config `udp_first_packet.enabled=false` restores the old behavior. Slots are per address family (two arrays, IPv4 and IPv6): an event decides the family of its layer (an IPv6-layer CONNECT to an IPv4-mapped remote decides IPv4), a datagram follows its own family's slot and, while that is empty, the other family's (a dual-stack socket's BIND is on the IPv6 layer), and a CLOSE clears the other family's slot only when the same PID wrote it.
 - Each app-level UDP port gets its own SOCKS5 UDP ASSOCIATE session (RFC 1928)
 - **Per-packet addressing** (v0.10.3): the NETWORK worker does not reflect a proxied datagram. It hands `UdpOutbound{app_port, group_id, dst, payload}` to the relay (`UdpOutboundSink::submit`, a non-blocking post onto the relay strand) and consumes the original packet. Each datagram therefore keeps its own destination, so one socket that talks to several peers (DNS to two resolvers, STUN/WebRTC, games, QUIC) no longer has its packets sent to whichever destination was seen last. Before v0.10.3 the destination came from a per-port table entry that every packet overwrote.
-- Upstream queues per app port; each port has one `flush_port` coroutine, so a slow SOCKS5 handshake for one socket only delays that socket. Limits (`UdpQueueLimits`): 8192 datagrams / 32 MB in flight overall, 512 per port; excess is dropped and counted (`[UDP-RELAY] Dropped datagram`). If the session cannot be created, that port's queue is dropped instead of paying the handshake timeout per datagram.
+- Upstream queues per app port; each port has one `flush_port` coroutine, so a slow SOCKS5 handshake for one socket only delays that socket. Limits (`UdpQueueLimits`): 8192 datagrams / 32 MB in flight overall, 512 per port, 1024 active ports; excess is dropped and counted (`[UDP-RELAY] Dropped datagram`, exposed in `/api/stats.limits`). If the session cannot be created, that port's queue is dropped instead of paying the handshake timeout per datagram.
 - Downstream: the reply is injected with the source address the SOCKS5 UDP header names (the real responder), and only when that address:port is in the socket's peer set (peers it sent to; LRU, 1024 per socket). Other datagrams are dropped (`filtered`), like an address-and-port restricted NAT.
-- `UdpSessionTable` (keyed by app port) now holds app-side metadata only for injection (app address, interface, pid, group) plus the most recent destination for the connection list and the DNS 10 s idle rule. Peer sets are dropped by the relay's 30 s cleanup once the route expires.
+- `UdpSessionTable` (keyed by app port) holds app-side metadata for injection (app address, interface, pid, group) plus the most recent destination for the connection list and the DNS 10 s idle rule. Peer sets are dropped by the relay's 30 s cleanup once the route expires.
 - Response routing stays per app port — no cross-process bleed
 - `UdpTrackerEntry` is `{group_id, pid, policy_id}` — trivially copyable, `policy_id` indexes the published `PolicyTable`
 - Dst excludes are evaluated per packet in the NETWORK worker via a `PolicyReader` (one generation compare per packet), for connected and unconnected sockets alike. WFP raises a SOCKET CONNECT event for each new remote an unconnected socket `sendto()`s, not only for `connect()`, so the SOCKET layer cannot tell a socket's only destination from one of many; before v0.10.3 it cleared the tracker slot on an excluded CONNECT, which also sent the socket's other destinations direct.
 - The SOCKS5 UDP data socket binds the wildcard address (to reach a remote relay), so downstream drops any datagram whose sender is not the relay endpoint.
 - See `src/udp/` for all UDP-specific files
 
-### DNS proxy (optional, off by default)
+### Adapter-free DNS architecture (v0.19)
 
-- User enables via Settings → DNS Proxy toggle
-- **Forwarder mode** (only mode implemented): `dns_forwarder` listens UDP on `127.0.0.2:53`, forwards queries to upstream (default `8.8.8.8:53`) via SOCKS5 UDP ASSOCIATE using the first proxy group's endpoint; a query with no UDP answer within 1.5 s, or a truncated one, is retried as DNS over TCP through a SOCKS5 CONNECT. If the proxy refuses UDP ASSOCIATE at start, the forwarder checks that CONNECT to the upstream works and runs TCP-only (every query over TCP); if that fails too, DNS is not enabled and system DNS is untouched
-- `DnsManager` (src/core/dns_manager.hpp) orchestrates:
-  - **System DNS auto-config**: on enable, saves original DNS per active IPv4 interface to `dns_state.json`, points interfaces to `127.0.0.2` via `SetInterfaceDnsSettings`
-  - **Hot-reload**: config changes call `request()`, which returns at once; a dedicated DNS thread runs `apply()` on the newest request (older queued ones are dropped), which diffs new vs current config and starts / stops / restarts forwarder + updates system DNS accordingly, no restart required. Progress and failures are reported as `DnsStatus` (`/api/stats` `dns`, push `dns_status`)
-  - **Crash recovery**: on startup, if `dns_state.json` exists it means the previous session exited abnormally — restore system DNS from file, then delete it
-- Limitation: clients reach the forwarder over UDP only (no TCP listener on `127.0.0.2:53`).
-- TCP:53 from a *proxied* process (e.g. Chromium's built-in resolver) is handled by the TCP relay, not the forwarder, whether or not the DNS proxy is enabled: the destination is rewritten to `dns.upstream_host:dns.upstream_port` and sent through the process's proxy group (`proxy/tcp_dns_upstream.hpp`, published by `DnsManager::apply`). The relay speaks SOCKS5 with an IPv4 destination, so when `upstream_host` is not an IPv4 literal (a hostname, IPv6, loopback or `0.0.0.0`) it falls back to `8.8.8.8:53` and logs a warning. Before v0.13.1 this was hardcoded to `8.8.8.8:53`.
+v0.19 replaces the legacy `SetInterfaceDnsSettings` (`127.0.0.2`) adapter-mutating DNS forwarder with a unified, **zero-NIC-mutation** DNS stack shared across WinDivert and Hook modes:
+
+- **Shared `DnsResolver` (`src/core/dns_wire.hpp`, `dns_cache.hpp`, `dns_policy.hpp`, `dns_resolver.hpp`)**:
+  - Bounded LRU TTL cache (4096 entries, keyed by `(group_id, qname, qtype, qclass)`, clamping positive TTL to `[5s, 300s]` and negative SOA TTL to `[5s, 60s]`, stamping client TXIDs on hit).
+  - Persistent per-group SOCKS5 UDP ASSOCIATE channel with bounded automatic RFC 7766 TCP-over-SOCKS5 fallback (60 s UDP cooldown when a proxy refuses UDP ASSOCIATE).
+  - `DnsPolicy` built-in LAN bypass (single-label names, `.local`, `.lan`, `.home.arpa`, `.internal`, `.localdomain`, `in-addr.arpa`, `ip6.arpa`), user-configurable `dns.bypass_suffixes`, and exact-match proxy host anti-loop bypass (`set_bypass_hosts()`).
+- **Per-process DNS anti-pollution (always on in both WinDivert & Hook modes)**:
+  - For every proxied process (even TCP-only rules), outbound UDP:53 and TCP:53 (including LAN router DNS like `192.168.x.1:53`, excluding loopback/multicast) are intercepted ahead of `default_exclude_cidrs` (still honouring explicit per-rule `dst_filter`) and resolved through that process's proxy group against `dns.upstream_host:53`.
+  - When `ipv6.mode == "block"` (and not `"proxy"`), proxied `AAAA` queries receive an instant empty NODATA reply for fast IPv4 fallback.
+  - Upstream failure fails closed (`SERVFAIL`) to prevent DNS leaks; exiting ProxyClaw immediately restores direct DNS.
+  - In Hook mode, `getaddrinfo` / `GetAddrInfoW` / `GetAddrInfoExW` are additionally intercepted in `proxyclaw_hook64.dll` / `proxyclaw_hook32.dll` and resolved to real IPs via `\\.\pipe\proxyclaw-hook-dns-v1` (bypass suffixes and host-offline fail-open stay on OS resolution).
+- **Transparent system DNS anti-pollution (WinDivert opt-in, default OFF)**:
+  - `DnsManager` (`src/core/dns_manager.hpp`) queries Windows `Dnscache` service PID via SCM (`QueryServiceStatusEx`) and arms WinDivert `system_dns` tracking without ever calling `SetInterfaceDnsSettings` or creating `dns_state.json`.
+  - Legacy `dns.mode = "forwarder"` configs migrate smoothly to `"transparent"`; one-time startup `recover_crash_state()` still cleans up any pre-v0.19 `dns_state.json` backup.
+  - `AAAA` is never stripped for system-wide `Dnscache` queries. Built-in LAN, user `dns.bypass_suffixes`, and configured proxy hostnames pass direct to local OS DNS.
+  - **Automatic fail-open**: if the default proxy group becomes unreachable, `windivert_network_udp` re-injects the original packet directly to local OS DNS, arms a 5 s fast-bypass cooldown, sets `stats.dns.fallback = true` (pushed via `dns_status`), and auto-recovers on the first succeeding upstream probe after cooldown (or config change).
+
+### Explicit resource caps & shared `(pid, psn)` metadata cache (v0.18)
+
+- Every in-flight table and session pool enforces explicit upper bounds (`tcp_limiter_`, `UdpQueueLimits`, `ipv6_flow_table`, `hook_flow_table`, `DnsResolver` pending/TCP caps) and reports live usage, peaks, and overflow counters under `/api/stats.limits` and `/api/stats.dns_resolver`.
+- `process_info_cache` (`src/process/process_info_cache.hpp`) caches static process metadata (image path, command line, Store Package Family Name) keyed by `(pid, psn)` with bounded LRU eviction and live PSN verification on lookup, avoiding repeated `OpenProcess` / PEB reads across rule matching, icon lookup, and `/api/processes/:pid/detail`.
 
 ## API Endpoints
 
@@ -596,7 +623,7 @@ DELETE /api/auto-rules/:id         - Delete auto rule
 POST   /api/auto-rules/:id/exclude/:pid - Exclude a running process from an auto rule (runtime only, keyed by pid+psn; 404 if rule or process missing)
 DELETE /api/auto-rules/:id/exclude/:pid - Remove PID exclusion
 GET    /api/proxy-groups           - List proxy groups
-POST   /api/proxy-groups           - Create proxy group (400: port not 1-65535, empty host or host:port, type != socks5, non-empty user/password)
+POST   /api/proxy-groups           - Create proxy group (400: port not 1-65535, empty host or host:port, type != socks5; optional RFC 1929 user/password supported since v0.17)
 PUT    /api/proxy-groups/:id       - Update proxy group (same validation)
 DELETE /api/proxy-groups/:id       - Delete proxy group
 POST   /api/proxy-groups/:id/migrate - Migrate rules from one group to another before delete
@@ -604,30 +631,32 @@ POST   /api/proxy-groups/:id/test  - Measure latency to test_url
 POST   /api/proxy-groups/:id/test-ipv6 - IPv6 egress check (marks/clears the group in ipv6_egress)
 GET    /api/config                 - Get full config JSON
 PUT    /api/config                 - Save full config JSON (proxy_groups validated as above)
-GET    /api/stats                  - Counts (hijacked_pids, auto_rules_count, tree_ready, process_count, config_version, ipv6_unmanaged {tcp, udp}, ipv6_blocked {tcp, udp}, ipv6_proxied {tcp, udp}, ipv6 {mode, proxy_available, flows, egress, syn_blocked, syn_allowed, syn_parked, syn_watchdog}, dns, interception {mode, active, ...}, decisions {written, dropped, capacity}, tcp_syn_parking)
+GET    /api/stats                  - Counts (hijacked_pids, auto_rules_count, tree_ready, process_count, config_version, ipv6_unmanaged {tcp, udp}, ipv6_blocked {tcp, udp}, ipv6_proxied {tcp, udp}, ipv6 {...}, dns {state, mode, fallback, cache_hits, proxied, bypassed, fallback_count, ...}, dns_resolver {...}, interception {mode, active, hook {...}}, limits {...}, decisions {written, dropped, capacity}, tcp_syn_parking)
+GET    /api/diagnostics/export     - One-click sanitized diagnostic ZIP (summary.json, config.sanitized.json with [REDACTED] passwords, proxyclaw.log, v0.18)
 GET    /api/env                    - Environment info
 POST   /api/shell/browse-exe       - Open file dialog for .exe
 POST   /api/shell/reveal           - Reveal file in Explorer
 ```
 
-The engine is always-on while `proxyclaw.exe` runs — there is no start/stop control plane. In WinDivert mode, the WinDivert layers + TCP acceptors + UDP relay + DNS manager are initialized at startup and torn down on shutdown; in Hook mode (`interception.mode = "hook"`), the named-pipe server, loopback TCP relays, and injector sweep run instead (no WinDivert handles or unused WinDivert acceptors are opened).
+The engine is always-on while `proxyclaw.exe` runs — there is no start/stop control plane. In WinDivert mode, the WinDivert layers + TCP acceptors + UDP relay + `DnsResolver` + `DnsManager` are initialized at startup and torn down on shutdown; in Hook mode (`interception.mode = "hook"`), the control & DNS named-pipe servers, loopback TCP/UDP relays, `DnsResolver`, and x64/x86 injector sweep run instead (no WinDivert handles or unused WinDivert acceptors are opened).
 
 **Shutdown order (v0.13.1+).** `app::shutdown()` follows WinDivert's documented
 `WinDivertShutdown` → join → `WinDivertClose` order instead of closing handles
-under blocked workers: (1) flush the debounced window-geometry save, restore
-DNS, stop Hook mode (`hook_->stop()`) if active; (2) phase 1 per WinDivert
-layer — NETWORK layers (`wd_network_`, `wd_network_v6_`, `wd_network_udp_`)
-call `WinDivertShutdown(RECV)` and join their workers (they drain the queue,
-re-injecting as usual, and exit on `ERROR_NO_DATA`; the handle stays open for
-sends), SOCKET layers (`wd_socket_`, `wd_socket_udp_`) call
-`WinDivertShutdown(BOTH)` and join their dedicated receive threads (SOCKET
-handles are never associated with Asio's IOCP — see PR #4); the SYN parker
-drains through the still-open NETWORK handle after the TCP workers are gone;
-(3) TCP acceptors (in WinDivert mode) + HTTP API stop, `io_context` workers
-joined; (4) only then `WinDivertClose` on all five handles (`wd_network_udp_`,
-`wd_socket_udp_`, `wd_socket_`, `wd_network_`, `wd_network_v6_`), when no
-strand handler or UDP relay injection can still use them. Unexpected
-`WinDivertRecv` errors back off 1 ms instead of spinning.
+under blocked workers: (1) flush the debounced window-geometry save, disarm
+transparent system DNS (`dns_mgr_.stop()`), stop Hook mode (`hook_->stop()`) if
+active; (2) phase 1 per WinDivert layer — NETWORK layers (`wd_network_`,
+`wd_network_v6_`, `wd_network_udp_`) call `WinDivertShutdown(RECV)` and join
+their workers (they drain the queue, re-injecting as usual, and exit on
+`ERROR_NO_DATA`; the handle stays open for sends), SOCKET layers (`wd_socket_`,
+`wd_socket_udp_`) call `WinDivertShutdown(BOTH)` and join their dedicated
+receive threads (SOCKET handles are never associated with Asio's IOCP — see
+PR #4); the SYN parker drains through the still-open NETWORK handle after the
+TCP workers are gone; (3) TCP acceptors (in WinDivert mode) + `DnsResolver` +
+HTTP API stop, `io_context` workers joined; (4) only then `WinDivertClose` on
+all five handles (`wd_network_udp_`, `wd_socket_udp_`, `wd_socket_`,
+`wd_network_`, `wd_network_v6_`), when no strand handler or UDP relay injection
+can still use them. Unexpected `WinDivertRecv` errors back off 1 ms instead of
+spinning.
 
 **Runtime state written from more than one thread (v0.13.1).**
 - Proxy groups for the TCP relay live in `proxy/proxy_group_table.hpp`: the
@@ -653,10 +682,11 @@ strand handler or UDP relay injection can still use them. Unexpected
 Push events (delivered via `WM_PUSH_TO_FRONTEND` → `PostWebMessageAsJson`,
 *not* over HTTP — see "Backend → frontend push" above):
 - `process_update` — full process-tree snapshot, after the projection's
-  100 ms coalesce window
+  100 ms coalesce window (and immediately once ETW rundown verification flips
+  `tree_ready = true`)
 - `auto_rule_changed` — `{action: string}`; tells the frontend to refetch
   rules-related state
-- `dns_status` — current DNS proxy status payload when DNS state changes
+- `dns_status` — current system DNS status payload on discrete state/fallback transitions
 
 ## Config Schema (`proxyclaw.json`)
 
@@ -671,6 +701,8 @@ Push events (delivered via `WM_PUSH_TO_FRONTEND` → `PostWebMessageAsJson`,
       "host": "127.0.0.1",
       "port": 7890,
       "type": "socks5",
+      "user": "",
+      "password": "",
       "test_url": "http://www.gstatic.com/generate_204"
     }
   ],
@@ -695,11 +727,10 @@ Push events (delivered via `WM_PUSH_TO_FRONTEND` → `PostWebMessageAsJson`,
   "log_level": "info",
   "dns": {
     "enabled": false,
-    "mode": "forwarder",
+    "mode": "transparent",
     "upstream_host": "8.8.8.8",
     "upstream_port": 53,
-    "listen_host": "127.0.0.2",
-    "listen_port": 53
+    "bypass_suffixes": []
   },
   "tcp_syn_parking": { "enabled": true, "watchdog_ms": 20, "pool_size": 256 },
   "udp_first_packet": { "enabled": true, "watchdog_ms": 20 },
@@ -709,41 +740,42 @@ Push events (delivered via `WM_PUSH_TO_FRONTEND` → `PostWebMessageAsJson`,
 ```
 
 - `default_exclude_cidrs` (and per-rule `dst_filter` CIDRs) accept both IPv4 and IPv6 CIDRs.
+- `dns.mode` defaults to `"transparent"` (adapter-free WinDivert `Dnscache` interception, `enabled: false` by default); legacy `"forwarder"` configs migrate smoothly on load. `dns.bypass_suffixes` adds custom direct-DNS suffixes alongside built-in LAN suffixes.
 - `tcp_syn_parking` and `udp_first_packet` are read at startup only (`enabled: false` is the kill switch; `watchdog_ms` is clamped to 5–50 and `pool_size` to 32–4096).
 - `ipv6.mode` (`"block"` | `"proxy"` | `"direct"`, default `"block"`) is read at runtime.
 - `interception.mode` (`"windivert"` | `"hook"`, default `"windivert"`) is read at startup only (restart to switch).
 
 ## Build
 
-- **Configure**: `python scripts/prepare_release_deps.py`, then `cmake --preset windows` (VS 2022) or `cmake --preset windows-vs2026` (uses `CMakePresets.json`)
+- **Dependencies**: header-only C++ libraries (`quill`, `nlohmann-json`, `cpp-httplib`, `asio`) are pinned in the root `vcpkg.json` manifest; WinDivert, Microsoft Detours, and WebView2 are restored and SHA256-verified by `python scripts/prepare_release_deps.py`; Python E2E/UI tooling dependencies are declared in `pyproject.toml` (`python -m pip install ".[dev]"`).
+- **Configure**: `python scripts/prepare_release_deps.py`, then `cmake --preset windows` (VS 2022) or `cmake --preset windows-vs2026` (uses `CMakePresets.json` + `VCPKG_ROOT` manifest mode)
 - **Build Release**: `cmake --build build --config Release`
 - **Build Debug**: `cmake --build build --config Debug`
-- **Unit tests**: `ctest --test-dir build -C Release --output-on-failure` (24 native CTest targets covering auth, DNS, config, logging, projection, rules, concurrency, TCP/UDP redirect, IPv6, hook protocol, and runtime state — see `CMakeLists.txt`)
+- **32-bit Hook DLL (WOW64)**: `cmake -S . -B build-hook32 -G "Visual Studio 18 2026" -A Win32 -DPROXYCLAW_HOOK32_ONLY=ON -DPROXYCLAW_DETOURS_DIR=... && cmake --build build-hook32 --config Release`
+- **Unit tests**: `ctest --test-dir build -C Release --output-on-failure` (28+ native CTest targets covering auth, DNS wire/policy/cache/manager, config, logging, diagnostics, projection, rules, concurrency, TCP/UDP redirect, IPv6, hook protocol/pipes, resource caps, latency histogram, process info cache, and runtime state — see `CMakeLists.txt`)
 - **Run** (admin required): `.\build\Release\proxyclaw.exe`
 - **Frontend dev**: `cd frontend && npm run dev`, then start proxyclaw.exe with `PROXYCLAW_DEV_URL=http://localhost:5173` and `--dev-hooks` (release builds ignore the variable otherwise; the window enters through `/api/session`, proxied by Vite)
-- **Frontend lint & typecheck**: `cd frontend && npm run lint && npm run typecheck` (ESLint + `tsc --noEmit`)
-- **Frontend unit tests**: `cd frontend && npm test` (Vitest)
-- **Frontend build**: `cd frontend && npm run build`
+- **Frontend lint, typecheck, tests & build**: `cd frontend && npm run lint && npm run typecheck && npm test && npm run build` — works standalone without writing into `frontend/src/`; CMake generates `build/generated/frontend/version.ts` out-of-tree and Vite aliases `@/version` there when present (falling back to tracked `src/version.fallback.ts`).
 - **Refresh-coalesce toggle** (default ON since v0.10): pass `-DPROXYCLAW_PROJECTION_COALESCE=OFF` to disable the 100 ms coalesce timer when benchmarking (see "Coalescing" in Key Architectural Decisions).
 
-### Resource path resolution (v0.9.0)
+### Resource path resolution (v0.9.0 / UTF-8 v0.18.1)
 
-Earlier versions resolved `proxyclaw.log`, `proxyclaw.json`, `dns_state.json`, and `frontend/dist` against the launching shell's cwd, which silently broke when running under Task Scheduler (cwd = `system32`), via shortcut, or from a parent directory. v0.9.0 makes resolution explicit and cwd-independent:
+Earlier versions resolved `proxyclaw.log`, `proxyclaw.json`, `dns_state.json`, and `frontend/dist` against the launching shell's cwd, which silently broke when running under Task Scheduler (cwd = `system32`), via shortcut, or from a parent directory. Resource paths are anchored explicitly to `exe_directory()` (`src/core/exe_paths.hpp`) using wide `std::filesystem::path` and UTF-8 encoding (`assets/proxyclaw.manifest` enables `activeCodePage=UTF-8`, verified end-to-end under non-ASCII/Chinese install paths since v0.18.1):
 
-- **`src/core/exe_paths.hpp`** — small header exposing `exe_path()` / `exe_directory()` / `exe_relative(name)`. All four resources go through these.
+- **`src/core/exe_paths.hpp`** — exposes `exe_path()` / `exe_directory()` / `exe_relative(name)` and UTF-8 helpers.
 - **`proxyclaw.log`** — written to `exe_directory() / "proxyclaw.log"` (set in `main.cpp::setup_logger`).
-- **`proxyclaw.json`** — `--config <path>` if explicitly passed, otherwise `exe_directory() / "proxyclaw.json"`. Wired in `app::app(...)` ctor's initializer list.
-- **`dns_state.json`** — `dns_manager` constructor receives `exe_relative("dns_state.json")` from `app::app`.
-- **`frontend/dist`** — `http_api_server::setup_static_files` candidate list anchors to `get_executable_dir()` (release zip layout: `<exe>/frontend/dist`; dev build layout: `<exe>/../../frontend/dist`); cwd-relative candidates were removed.
+- **`proxyclaw.json`** — `--config <path>` (parsed via `GetCommandLineW` / `CommandLineToArgvW`) if explicitly passed, otherwise `exe_directory() / "proxyclaw.json"`.
+- **`dns_state.json`** — legacy pre-v0.19 crash-recovery path (`exe_relative("dns_state.json")`), restored once on startup if present and never newly created in v0.19+.
+- **`frontend/dist`** — `http_api_server::setup_static_files` anchors to `get_executable_dir()` (release zip layout: `<exe>/frontend/dist`; dev build layout: `<exe>/../../frontend/dist`) and mounts static assets cleanly across arbitrary Unicode paths.
 
-One deliberate exception (v0.9.6): the **WebView2 user data folder** — pure browser cache, not configuration — lives in `%LOCALAPPDATA%\clew\webview_data` (`exe_paths.hpp::local_app_data_directory`, falling back to the old exe-relative `proxyclaw_webview_data` only if `%LOCALAPPDATA%` cannot be resolved). It cannot be exe-relative: when the app is installed under `Program Files`, WebView2's sandboxed child processes cannot use a user data folder inside the install directory and controller creation fails with `0x800700aa` (issue #5, reproduced and variable-isolated 2026-08-31).
+One deliberate exception (v0.9.6): the **WebView2 user data folder** — pure browser cache, not configuration — lives in `%LOCALAPPDATA%\ProxyClaw\webview_data` (`exe_paths.hpp::local_app_data_directory`, falling back to exe-relative `proxyclaw_webview_data` only if `%LOCALAPPDATA%` cannot be resolved). It cannot be exe-relative: when the app is installed under `Program Files`, WebView2's sandboxed child processes cannot use a user data folder inside the install directory and controller creation fails with `0x800700aa` (issue #5).
 
 The autostart Task Scheduler entry pins `--config <abs path>` explicitly so a system32-cwd launch still finds the user's config. `--minimized` is also part of the registered command line when "Start minimized to tray" is on.
 
 ## Build notes
 
-- WinDivert + `SetInterfaceDnsSettings` both require administrator privileges. The UAC manifest is embedded via linker `/MANIFESTUAC:level='requireAdministrator'` (see `CMakeLists.txt`) — double-click triggers UAC prompt automatically.
-- ~35 translation units after the three-layer refactor (was a single TU in the legacy header-only layout). `CMakeLists.txt` enables `/MP` for parallel compilation; first clean build is noticeably longer than the legacy version, incremental builds are fine.
+- WinDivert and ETW process monitoring require administrator privileges. The UAC + PerMonitorV2 + UTF-8 `activeCodePage` manifest (`assets/proxyclaw.manifest`) is embedded via `assets/proxyclaw.rc` with `/MANIFEST:NO`.
+- ~35 translation units after the four-layer refactor. `CMakeLists.txt` enables `/MP` for parallel compilation; first clean build is noticeably longer than incremental builds.
 - Frontend builds to static files served by cpp-httplib at runtime; dev mode uses Vite's proxy to port 18080.
 - Kill `proxyclaw.exe` before rebuilding (MSVC LNK1104 error otherwise).
 - `python scripts/verify.py` runs the frontend lint, typecheck, unit tests and build, the native build, `ctest`, the layering checks (`scripts/check_layering.py`, also run in CI), and the real-WinDivert e2e suites (`tests/e2e_rule_policy.py`, `tests/e2e_api_test.py`), each stage with its own timeout. The e2e stage needs an administrator shell; `--no-e2e` skips it. `--stress` adds the bounded stress smoke (`tests/stress_backend.py --ci`).
@@ -753,15 +785,15 @@ The autostart Task Scheduler entry pins `--config <abs path>` explicitly so a sy
 `.github/workflows/release.yml` runs on every push and PR to `main` (split into `build` → `e2e` → `publish` jobs so fast unit/lint/build feedback arrives independently and release publishing is not blocked by transient e2e flakes):
 
 - **Build & unit job**:
-  - `scripts/check_layering.py`, frontend `npm run lint` / `npm run typecheck` / `npm test` / `npm run build`, native Release build (`proxyclaw.exe` + `proxyclaw_hook64.dll`), `ctest` (all native unit tests);
+  - `scripts/check_layering.py`, frontend `npm run lint` / `npm run typecheck` / `npm test` / `npm run build` (using out-of-tree `build/generated/frontend/version.ts`), native x64 Release build (`proxyclaw.exe` + `proxyclaw_hook64.dll`), 32-bit WOW64 build (`proxyclaw_hook32.dll` + `hook32_probe.exe`), and `ctest` (all native unit tests);
   - `tests/run_proxy_health_tests.py` and `tests/run_dns_network_tests.py` — the loopback harnesses (SOCKS5 relay, UDP cleanup, DNS forwarder);
-- **E2E job** (consumes the packaged portable zip):
-  - `tests/e2e_rule_policy.py` — launches the built `proxyclaw.exe` with the real WinDivert driver and judges rules, UDP per-packet addressing, IPv6 block/proxy, and the staged speed test by what actually leaves the machine;
-  - `tests/e2e_hook_mode.py` — launches the built `proxyclaw.exe` in Hook mode (`interception.mode = "hook"`), verifies Detours injection, TCP redirect via SOCKS5, IPv6 handling, and `/api/tcp` original-destination display;
+- **E2E job** (consumes the packaged portable zip, Python test deps installed via `pyproject.toml`):
+  - `tests/e2e_rule_policy.py` — launches the built `proxyclaw.exe` with the real WinDivert driver and judges rules, SOCKS5 auth, UDP per-packet addressing, per-process UDP/TCP:53 DNS rewriting & bypass, IPv6 block/proxy, and the staged speed test by what actually leaves the machine;
+  - `tests/e2e_hook_mode.py` — launches the built `proxyclaw.exe` in Hook mode (`interception.mode = "hook"`), verifies x64 + 32-bit WOW64 Detours injection, TCP/UDP redirect via SOCKS5, IPv6 handling, `getaddrinfo` / `GetAddrInfoExW` real-IP resolution via `\\.\pipe\proxyclaw-hook-dns-v1`, bypass suffixes, fail-closed on dead proxy, and `/api/tcp` original-destination display;
   - `tests/ui_webview2_screenshots.py` — opens the packaged app in a real WebView2 window over CDP, fails on any console / page error, and uploads the `ui-screenshots` artifact used by the README;
-  - `tests/shutdown_stress.py` — repeatedly starts and shuts down the packaged app to guard against shutdown hangs and handle races;
-  - `tests/e2e_api_test.py --exe <packaged proxyclaw.exe>` — the management API suite. It starts the packaged app with a throwaway config whose default group is a recording SOCKS5 server, so "went via the proxy" is judged by that server seeing the CONNECT rather than by a second exit IP. Also scans `proxyclaw.log` for the batch-notify and DELETE-latency invariants, and toggles the DNS proxy (system DNS is restored afterwards);
-  - `tests/stress_backend.py --ci --duration 45` — a bounded smoke on the packaged app: `stress_etw.py` process churn (target 40, 1–3 s lifetimes), hijack / unhijack every 0.5 s and 4 threads of concurrent GETs, with `proxyclaw.exe` working set / private bytes / handles sampled each second. It fails only on request errors, a proxyclaw crash or a dead API afterwards; latency and memory are reported, not gated (a shared runner is too noisy for thresholds). The JSON summary and console output are uploaded as the `stress-summary` artifact.
+  - `tests/shutdown_stress.py` — 24-round close-while-proxying stress test guarding against shutdown hangs, handle races, and exit crashes;
+  - `tests/e2e_api_test.py --exe <packaged proxyclaw.exe>` — the management API suite against the packaged app (including Unicode install-path smoke test, sanitized diagnostic ZIP export, and adapter-free transparent system DNS round-trip / cache / bypass / fail-open verification);
+  - `tests/stress_backend.py --ci --duration 45` — bounded performance baseline smoke on the packaged app (paired with `tests/compare_stress.py` for before/after regression comparisons); JSON summary uploaded as `stress-summary`.
 
 The Playwright push tests and HTTP log-scan helpers that predate the React frontend remain local-only history; the longer stress scenarios (`--scenario steady`, `--visibility-cycle`) are local tools.
 

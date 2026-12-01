@@ -85,6 +85,29 @@ export default function App() {
     wasVisible.current = visible
   }, [visible])
 
+  // Self-heal if the initial `ready` handshake predated backend ETW rundown
+  // (or raced a page reload): request one fresh replay when `tree_ready`
+  // becomes true, or if `/api/stats` reports live processes while our tree is
+  // still empty.
+  const replayedOnReady = useRef(false)
+  const lastEmptyReplayAt = useRef(0)
+  useEffect(() => {
+    if (!connected || !visible) return
+    const treeReady = stats?.tree_ready === true
+    if (treeReady && !replayedOnReady.current) {
+      replayedOnReady.current = true
+      postReady()
+      return
+    }
+    if (tree.length === 0 && (stats?.process_count ?? 0) > 0) {
+      const now = Date.now()
+      if (now - lastEmptyReplayAt.current >= 2000) {
+        lastEmptyReplayAt.current = now
+        postReady()
+      }
+    }
+  }, [connected, visible, stats?.tree_ready, stats?.process_count, tree.length])
+
   // Dynamic fields (hijacked, hijack_source, name) come from the pushed
   // tree; static fields (cmdline, image_path, package_family_name) from the one-shot detail query.
   const selectedProcess = useMemo<ProcessInfo | null>(() => {

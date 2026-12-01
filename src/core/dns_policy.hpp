@@ -32,7 +32,9 @@ public:
         "ip6.arpa",
     };
 
-    DnsPolicy() : custom_(std::make_shared<const std::vector<std::string>>()) {}
+    DnsPolicy()
+        : custom_(std::make_shared<const std::vector<std::string>>())
+        , exact_hosts_(std::make_shared<const std::vector<std::string>>()) {}
 
     // Normalize a user-provided suffix rule (e.g. "  *.Corp.Example. " -> "corp.example").
     // Returns empty string when the entry is blank or contains only wildcards/dots.
@@ -85,6 +87,22 @@ public:
         custom_ = std::move(next);
     }
 
+    // Exact-match hostnames that must always resolve via local OS DNS (e.g.,
+    // configured SOCKS5 proxy domain names, avoiding bootstrap loops under
+    // transparent system Dnscache interception).
+    void set_bypass_hosts(const std::vector<std::string>& raw_hosts) {
+        auto next = std::make_shared<std::vector<std::string>>();
+        next->reserve(raw_hosts.size());
+        for (const auto& h : raw_hosts) {
+            auto norm = normalize_suffix(h);
+            if (!norm.empty() && norm.find('.') != std::string::npos) {
+                next->push_back(std::move(norm));
+            }
+        }
+        std::scoped_lock lk(mu_);
+        exact_hosts_ = std::move(next);
+    }
+
     [[nodiscard]] std::vector<std::string> bypass_suffixes() const {
         auto snap = load_custom();
         return *snap;
@@ -99,9 +117,18 @@ public:
         for (std::string_view suf : kBuiltinBypassSuffixes) {
             if (matches_suffix(dom, suf)) return true;
         }
-        const auto custom = load_custom();
+        std::shared_ptr<const std::vector<std::string>> custom;
+        std::shared_ptr<const std::vector<std::string>> hosts;
+        {
+            std::scoped_lock lk(mu_);
+            custom = custom_;
+            hosts = exact_hosts_;
+        }
         for (const auto& suf : *custom) {
             if (matches_suffix(dom, suf)) return true;
+        }
+        for (const auto& host : *hosts) {
+            if (dom == host) return true;
         }
         return false;
     }
@@ -114,6 +141,7 @@ private:
 
     mutable std::mutex mu_;
     std::shared_ptr<const std::vector<std::string>> custom_;
+    std::shared_ptr<const std::vector<std::string>> exact_hosts_;
 };
 
 } // namespace clew

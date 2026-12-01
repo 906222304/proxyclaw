@@ -219,7 +219,18 @@ void test_dns_policy() {
     CHECK(policy.is_bypassed("a.only.localtest"));
     CHECK(policy.is_bypassed("router.lan"));
 
-    std::cout << "PASS DnsPolicy built-in & custom suffix matching\n";
+    // Exact-match internal bypass hosts (e.g. SOCKS5 proxy domain names for
+    // anti-loop safety under transparent Dnscache interception).
+    policy.set_bypass_hosts({"PROXY.EXAMPLE.COM.", "  socks.corp.net  "});
+    CHECK(policy.is_bypassed("proxy.example.com"));
+    CHECK(policy.is_bypassed("PROXY.EXAMPLE.COM."));
+    CHECK(policy.is_bypassed("socks.corp.net"));
+    CHECK(!policy.is_bypassed("sub.proxy.example.com"));
+    CHECK(!policy.is_bypassed("example.com"));
+    policy.set_bypass_hosts({});
+    CHECK(!policy.is_bypassed("proxy.example.com"));
+
+    std::cout << "PASS DnsPolicy built-in, custom suffix, and exact host matching\n";
 }
 
 void test_dns_cache() {
@@ -348,17 +359,32 @@ void test_rule_only_filter_tracker_and_config() {
     // Dual-stack fallback from v6 dns_only slot works for v4 datagrams too.
     tracker->put_dns_only(clew::udp_family::v6, 54322, te);
     auto dual = tracker->get_any_proxied(clew::udp_family::v4, 54322);
-    CHECK(dual.has_value() && dual->dns_only && dual->entry.group_id == 2);
+    CHECK(dual.has_value() && dual->dns_only && !dual->system_dns && dual->entry.group_id == 2);
     tracker->clear(clew::udp_family::v6, 54322, 4242);
     CHECK(!tracker->get_any_proxied(clew::udp_family::v4, 54322).has_value());
+
+    // UdpPortTracker system_dns state: invisible to is_active()/get(), visible
+    // to get_any_proxied() with both dns_only=true and system_dns=true.
+    clew::UdpTrackerEntry sys_te{0, 8888, 0};
+    tracker->put_system_dns(clew::udp_family::v4, 54323, sys_te);
+    CHECK(tracker->decided(clew::udp_family::v4, 54323));
+    CHECK(!tracker->is_active(clew::udp_family::v4, 54323));
+    CHECK(!tracker->get(clew::udp_family::v4, 54323).has_value());
+    auto sys_slot = tracker->get_any_proxied(clew::udp_family::v4, 54323);
+    CHECK(sys_slot.has_value() && sys_slot->dns_only && sys_slot->system_dns &&
+          sys_slot->entry.group_id == 0 && sys_slot->entry.pid == 8888);
+    tracker->clear(clew::udp_family::v4, 54323, 8888);
+    CHECK(!tracker->get_any_proxied(clew::udp_family::v4, 54323).has_value());
 
     // DnsConfig JSON roundtrip + missing bypass_suffixes backward compatibility.
     const nlohmann::json legacy = {{"enabled", false}, {"upstream_host", "1.1.1.1"}};
     const auto parsed_legacy = legacy.get<clew::DnsConfig>();
+    CHECK(parsed_legacy.mode == "transparent");
     CHECK(parsed_legacy.upstream_host == "1.1.1.1");
     CHECK(parsed_legacy.bypass_suffixes.empty());
 
     clew::DnsConfig cfg;
+    CHECK(cfg.mode == "transparent");
     cfg.bypass_suffixes = {"corp.internal", "home.test"};
     const nlohmann::json j = cfg;
     const auto parsed = j.get<clew::DnsConfig>();
@@ -366,7 +392,7 @@ void test_rule_only_filter_tracker_and_config() {
     CHECK(parsed.bypass_suffixes[0] == "corp.internal");
     CHECK(parsed.bypass_suffixes[1] == "home.test");
 
-    std::cout << "PASS rule-only policy table, UdpPortTracker dns_only, and DnsConfig JSON\n";
+    std::cout << "PASS rule-only policy table, UdpPortTracker dns_only/system_dns, and DnsConfig JSON\n";
 }
 #endif
 

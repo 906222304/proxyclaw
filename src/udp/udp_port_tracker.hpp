@@ -44,14 +44,24 @@ static_assert(std::is_trivially_copyable_v<UdpTrackerEntry>,
 
 // A port is empty (no decision seen since its last CLOSE), direct (BIND seen,
 // not proxied, or pinned direct by the first-packet watchdog), proxied (all
-// UDP proxied), or dns_only (proxied process whose rule is TCP-only: non-DNS
-// UDP stays direct, port-53 DNS datagrams still route through DnsResolver).
+// UDP proxied), dns_only (proxied process whose rule is TCP-only: non-DNS
+// UDP stays direct, port-53 DNS datagrams route through DnsResolver fail-closed),
+// or system_dns (Windows Dnscache service when transparent system DNS is ON:
+// port-53 DNS datagrams route through DnsResolver with automatic fail-open to
+// local DNS on upstream proxy outage).
 // The NETWORK layer parks datagrams of empty ports (udp_first_packet.hpp).
-enum class udp_slot_state : uint8_t { empty = 0, direct = 1, proxied = 2, dns_only = 3 };
+enum class udp_slot_state : uint8_t {
+    empty      = 0,
+    direct     = 1,
+    proxied    = 2,
+    dns_only   = 3,
+    system_dns = 4,
+};
 
 struct UdpTrackedSlot {
     UdpTrackerEntry entry{};
     bool            dns_only{false};
+    bool            system_dns{false};
 };
 
 // UDP port numbers are per address family: an IPv4 socket and an IPv6-only
@@ -83,6 +93,15 @@ public:
         slot.entry = e;
         slot.owner_pid = e.pid;
         slot.state.store(udp_slot_state::dns_only, std::memory_order_release);
+    }
+
+    // Write transparent system DNS entry for svchost (Dnscache): port-53 DNS
+    // datagrams route through DnsResolver (group 0) with automatic fail-open.
+    void put_system_dns(udp_family f, uint16_t src_port, const UdpTrackerEntry& e) {
+        auto& slot = at(f, src_port);
+        slot.entry = e;
+        slot.owner_pid = e.pid;
+        slot.state.store(udp_slot_state::system_dns, std::memory_order_release);
     }
 
     // Decision "not proxied" (called from UDP SOCKET handler on strand).
@@ -144,18 +163,21 @@ public:
         return std::nullopt;
     }
 
-    // Entry for a datagram of family `f` if the slot is `proxied` or `dns_only`.
+    // Entry for a datagram of family `f` if the slot is `proxied`, `dns_only`,
+    // or `system_dns`.
     std::optional<UdpTrackedSlot> get_any_proxied(udp_family f, uint16_t port) const {
+        auto to_slot = [](const UdpTrackerSlot& sl, udp_slot_state s) -> std::optional<UdpTrackedSlot> {
+            if (s == udp_slot_state::proxied)    return UdpTrackedSlot{sl.entry, false, false};
+            if (s == udp_slot_state::dns_only)   return UdpTrackedSlot{sl.entry, true, false};
+            if (s == udp_slot_state::system_dns) return UdpTrackedSlot{sl.entry, true, true};
+            return std::nullopt;
+        };
         const auto& own = at(f, port);
         const auto s = own.state.load(std::memory_order_acquire);
-        if (s == udp_slot_state::proxied || s == udp_slot_state::dns_only)
-            return UdpTrackedSlot{own.entry, s == udp_slot_state::dns_only};
+        if (auto r = to_slot(own, s)) return r;
         if (s != udp_slot_state::empty) return std::nullopt;
         const auto& alt = at(other(f), port);
-        const auto sa = alt.state.load(std::memory_order_acquire);
-        if (sa == udp_slot_state::proxied || sa == udp_slot_state::dns_only)
-            return UdpTrackedSlot{alt.entry, sa == udp_slot_state::dns_only};
-        return std::nullopt;
+        return to_slot(alt, alt.state.load(std::memory_order_acquire));
     }
 
     // CLOSE of a socket of family `f` owned by `pid` (strand). Clears that

@@ -63,6 +63,7 @@ public:
             v2_config_ = j.get<ConfigV2>();
             has_v2_ = true;
 
+            normalize_dns_config();
             ensure_proxy_groups();
 
             PC_LOG_INFO("Config loaded from {}", path_utf8(source_path));
@@ -156,6 +157,7 @@ public:
             v2_config_ = std::move(test);
             has_v2_ = true;
             ensure_proxy_groups(/*persist=*/false);
+            normalize_dns_config();
             normalize_group_counter();
             if (!save()) {
                 v2_config_ = std::move(previous);
@@ -189,6 +191,12 @@ private:
         static std::atomic<uint64_t> seq{0};
         const auto tid = std::hash<std::thread::id>{}(std::this_thread::get_id());
         return std::format(".{:x}.{}.tmp", tid, seq.fetch_add(1, std::memory_order_relaxed));
+    }
+
+    void normalize_dns_config() {
+        if (v2_config_.dns.mode.empty() || v2_config_.dns.mode == "forwarder") {
+            v2_config_.dns.mode = "transparent";
+        }
     }
 
     void normalize_group_counter() {

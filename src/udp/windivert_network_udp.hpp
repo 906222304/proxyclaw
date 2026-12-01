@@ -41,6 +41,7 @@
 #include "core/dns_resolver.hpp"
 #include "core/log.hpp"
 #include "core/ip_family.hpp"
+#include "core/system_dns_observer.hpp"
 
 #include "rules/policy_table.hpp"
 #include "udp/udp_port_tracker.hpp"
@@ -52,6 +53,8 @@ namespace clew {
 
 class windivert_network_udp {
 public:
+    static constexpr int64_t kSystemDnsFallbackCooldownMs = 5000;
+
     // park_deadline 0 disables first-packet parking (pre-v0.11 behavior).
     windivert_network_udp(UdpPortTracker& tracker,
                           UdpSessionTable& session_table,
@@ -163,6 +166,18 @@ public:
         dns_resolver_.store(resolver, std::memory_order_release);
     }
 
+    // Transparent system DNS (v0.19 #3): intercept Dnscache UDP:53 with
+    // automatic fail-open to local DNS when the upstream proxy is down.
+    void set_system_dns(bool enabled, SystemDnsObserver* observer = nullptr) {
+        system_dns_observer_.store(observer, std::memory_order_release);
+        system_dns_enabled_.store(enabled, std::memory_order_release);
+        system_dns_fallback_until_ms_.store(0, std::memory_order_release);
+    }
+
+    void reset_system_dns_fallback() {
+        system_dns_fallback_until_ms_.store(0, std::memory_order_release);
+    }
+
     // Expose handle for reply injection from relay
     HANDLE handle() const { return handle_; }
 
@@ -189,6 +204,12 @@ public:
     uint64_t pass_count() const { return pass_count_.load(std::memory_order_relaxed); }
 
 private:
+    static int64_t steady_now_ms() noexcept {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+                   std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    }
+
     UdpPortTracker& tracker_;
     UdpSessionTable& session_table_;
     const PolicyPublisher& policies_;
@@ -202,6 +223,9 @@ private:
 
     std::atomic<UdpOutboundSink*> sink_{nullptr};
     std::atomic<DnsResolver*> dns_resolver_{nullptr};
+    std::atomic<bool> system_dns_enabled_{false};
+    std::atomic<SystemDnsObserver*> system_dns_observer_{nullptr};
+    std::atomic<int64_t> system_dns_fallback_until_ms_{0};
     std::atomic<uint16_t> dns_ip_id_{1};
     DecisionLog* decisions_{nullptr};
     const std::atomic<bool>* ipv6_block_{nullptr};
@@ -310,7 +334,8 @@ private:
                        const uint8_t* pkt_buf, UINT pkt_len,
                        const WINDIVERT_ADDRESS& addr,
                        const WINDIVERT_IPHDR& ip, const WINDIVERT_UDPHDR& udp,
-                       const void* payload, UINT payload_len) {
+                       const void* payload, UINT payload_len,
+                       bool system_dns = false) {
         if (!payload || payload_len < 12) {
             send_direct(pkt_buf, pkt_len, addr);
             return;
@@ -318,7 +343,8 @@ private:
         std::span<const uint8_t> query(static_cast<const uint8_t*>(payload), payload_len);
         DnsResolveOptions opts;
         opts.check_bypass = true;
-        opts.strip_aaaa_when_ipv6_blocked = true;
+        // Never strip AAAA for system-wide Dnscache (unproxied apps may need IPv6).
+        opts.strip_aaaa_when_ipv6_blocked = !system_dns;
         opts.for_udp = true;
 
         const uint32_t orig_dst_net      = ip.DstAddr;
@@ -327,12 +353,19 @@ private:
         const uint16_t app_src_port_net  = udp.SrcPort;
         const UINT32   ifidx             = addr.Network.IfIdx;
         const UINT32   subifidx          = addr.Network.SubIfIdx;
+        auto* obs = system_dns ? system_dns_observer_.load(std::memory_order_acquire) : nullptr;
 
         if (auto fast = resolver->try_resolve_fast(te.group_id, query, opts)) {
             if (fast->action == DnsAction::bypass) {
+                if (obs) obs->on_system_dns_bypassed();
                 send_direct(pkt_buf, pkt_len, addr);
                 return;
             }
+            if (system_dns && fast->action == DnsAction::failed) {
+                send_direct(pkt_buf, pkt_len, addr);
+                return;
+            }
+            if (obs && fast->action == DnsAction::cached) obs->on_system_dns_cache_hit();
             handoff_count_.fetch_add(1, std::memory_order_relaxed);
             if (!fast->wire.empty()) {
                 inject_dns_reply4(orig_dst_net, orig_dst_port_net,
@@ -342,6 +375,15 @@ private:
             return;
         }
 
+        if (system_dns) {
+            const int64_t until = system_dns_fallback_until_ms_.load(std::memory_order_acquire);
+            if (until > 0 && steady_now_ms() < until) {
+                if (obs) obs->on_system_dns_fallback();
+                send_direct(pkt_buf, pkt_len, addr);
+                return;
+            }
+        }
+
         handoff_count_.fetch_add(1, std::memory_order_relaxed);
         std::vector<uint8_t> qvec(query.begin(), query.end());
         std::vector<uint8_t> orig_pkt(pkt_buf, pkt_buf + pkt_len);
@@ -349,10 +391,29 @@ private:
             te.group_id, std::move(qvec), opts,
             [this, orig_pkt = std::move(orig_pkt), addr,
              orig_dst_net, orig_dst_port_net, app_src_net, app_src_port_net,
-             ifidx, subifidx](DnsResolveResult res) {
+             ifidx, subifidx, system_dns](DnsResolveResult res) {
+                auto* cb_obs = system_dns
+                    ? system_dns_observer_.load(std::memory_order_acquire)
+                    : nullptr;
                 if (res.action == DnsAction::bypass) {
+                    if (cb_obs) cb_obs->on_system_dns_bypassed();
                     send_direct(orig_pkt.data(), static_cast<UINT>(orig_pkt.size()), addr);
                     return;
+                }
+                if (system_dns && res.action == DnsAction::failed) {
+                    system_dns_fallback_until_ms_.store(
+                        steady_now_ms() + kSystemDnsFallbackCooldownMs,
+                        std::memory_order_release);
+                    if (cb_obs) cb_obs->on_system_dns_fallback();
+                    send_direct(orig_pkt.data(), static_cast<UINT>(orig_pkt.size()), addr);
+                    return;
+                }
+                if (system_dns) {
+                    system_dns_fallback_until_ms_.store(0, std::memory_order_release);
+                    if (cb_obs) {
+                        if (res.action == DnsAction::cached) cb_obs->on_system_dns_cache_hit();
+                        else cb_obs->on_system_dns_proxied();
+                    }
                 }
                 if (!res.wire.empty()) {
                     inject_dns_reply4(orig_dst_net, orig_dst_port_net,
@@ -368,7 +429,8 @@ private:
                        const WINDIVERT_ADDRESS& addr,
                        const WINDIVERT_IPV6HDR& ip6,
                        uint16_t src_port, uint16_t dest_port,
-                       const void* payload, UINT payload_len) {
+                       const void* payload, UINT payload_len,
+                       bool system_dns = false) {
         if (!payload || payload_len < 12) {
             send_direct(pkt_buf, pkt_len, addr);
             return;
@@ -376,7 +438,7 @@ private:
         std::span<const uint8_t> query(static_cast<const uint8_t*>(payload), payload_len);
         DnsResolveOptions opts;
         opts.check_bypass = true;
-        opts.strip_aaaa_when_ipv6_blocked = true;
+        opts.strip_aaaa_when_ipv6_blocked = !system_dns;
         opts.for_udp = true;
 
         std::array<uint8_t, 16> orig_dst6{};
@@ -385,18 +447,34 @@ private:
         std::memcpy(app_src6.data(),  ip6.SrcAddr, 16);
         const UINT32 ifidx    = addr.Network.IfIdx;
         const UINT32 subifidx = addr.Network.SubIfIdx;
+        auto* obs = system_dns ? system_dns_observer_.load(std::memory_order_acquire) : nullptr;
 
         if (auto fast = resolver->try_resolve_fast(te.group_id, query, opts)) {
             if (fast->action == DnsAction::bypass) {
+                if (obs) obs->on_system_dns_bypassed();
                 send_direct(pkt_buf, pkt_len, addr);
                 return;
             }
+            if (system_dns && fast->action == DnsAction::failed) {
+                send_direct(pkt_buf, pkt_len, addr);
+                return;
+            }
+            if (obs && fast->action == DnsAction::cached) obs->on_system_dns_cache_hit();
             handoff_count_.fetch_add(1, std::memory_order_relaxed);
             if (!fast->wire.empty()) {
                 inject_dns_reply6(orig_dst6, dest_port, app_src6, src_port,
                                   ifidx, subifidx, fast->wire);
             }
             return;
+        }
+
+        if (system_dns) {
+            const int64_t until = system_dns_fallback_until_ms_.load(std::memory_order_acquire);
+            if (until > 0 && steady_now_ms() < until) {
+                if (obs) obs->on_system_dns_fallback();
+                send_direct(pkt_buf, pkt_len, addr);
+                return;
+            }
         }
 
         handoff_count_.fetch_add(1, std::memory_order_relaxed);
@@ -406,10 +484,29 @@ private:
             te.group_id, std::move(qvec), opts,
             [this, orig_pkt = std::move(orig_pkt), addr,
              orig_dst6, dest_port, app_src6, src_port,
-             ifidx, subifidx](DnsResolveResult res) {
+             ifidx, subifidx, system_dns](DnsResolveResult res) {
+                auto* cb_obs = system_dns
+                    ? system_dns_observer_.load(std::memory_order_acquire)
+                    : nullptr;
                 if (res.action == DnsAction::bypass) {
+                    if (cb_obs) cb_obs->on_system_dns_bypassed();
                     send_direct(orig_pkt.data(), static_cast<UINT>(orig_pkt.size()), addr);
                     return;
+                }
+                if (system_dns && res.action == DnsAction::failed) {
+                    system_dns_fallback_until_ms_.store(
+                        steady_now_ms() + kSystemDnsFallbackCooldownMs,
+                        std::memory_order_release);
+                    if (cb_obs) cb_obs->on_system_dns_fallback();
+                    send_direct(orig_pkt.data(), static_cast<UINT>(orig_pkt.size()), addr);
+                    return;
+                }
+                if (system_dns) {
+                    system_dns_fallback_until_ms_.store(0, std::memory_order_release);
+                    if (cb_obs) {
+                        if (res.action == DnsAction::cached) cb_obs->on_system_dns_cache_hit();
+                        else cb_obs->on_system_dns_proxied();
+                    }
                 }
                 if (!res.wire.empty()) {
                     inject_dns_reply6(orig_dst6, dest_port, app_src6, src_port,
@@ -503,6 +600,15 @@ private:
 
         if (dest_port == 53 && is_v6_dns_interceptable(dst)) {
             if (auto* resolver = dns_resolver_.load(std::memory_order_acquire)) {
+                if (tracked->system_dns) {
+                    if (system_dns_enabled_.load(std::memory_order_acquire)) {
+                        handle_dns_v6(resolver, tracked->entry, pkt_buf, pkt_len, addr, ip6,
+                                      src_port, dest_port, payload, payload_len, /*system_dns=*/true);
+                        return;
+                    }
+                    send_direct(pkt_buf, pkt_len, addr);
+                    return;
+                }
                 if (policies.evaluate_v6_rule_only(tracked->entry.policy_id, dst, dest_port)
                         == IpExcludeReason::none) {
                     handle_dns_v6(resolver, tracked->entry, pkt_buf, pkt_len, addr, ip6,
@@ -611,7 +717,7 @@ private:
             return;
         }
 
-        // Check if this port is tracked for UDP proxy (or dns_only for TCP-only rules)
+        // Check if this port is tracked for UDP proxy (or dns_only / system_dns)
         auto tracked = tracker_.get_any_proxied(udp_family::v4, src_port);
         if (!tracked) {
             // Not tracked — passthrough
@@ -624,6 +730,15 @@ private:
         const uint16_t dest_port = ntohs(udp->DstPort);
         if (dest_port == 53 && is_v4_dns_interceptable(dest_ip)) {
             if (auto* resolver = dns_resolver_.load(std::memory_order_acquire)) {
+                if (tracked->system_dns) {
+                    if (system_dns_enabled_.load(std::memory_order_acquire)) {
+                        handle_dns_v4(resolver, te, pkt_buf, pkt_len, addr, *ip, *udp,
+                                      payload, payload_len, /*system_dns=*/true);
+                        return;
+                    }
+                    send_direct(pkt_buf, pkt_len, addr);
+                    return;
+                }
                 if (policies.evaluate_rule_only(te.policy_id, dest_ip, dest_port)
                         == IpExcludeReason::none) {
                     handle_dns_v4(resolver, te, pkt_buf, pkt_len, addr, *ip, *udp,

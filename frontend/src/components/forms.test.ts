@@ -7,6 +7,7 @@ import {
   dnsStatusText,
   interceptionErrorText,
   interceptionStatusText,
+  parseBypassSuffixes,
   parseImportedConfig,
   patchConfig,
 } from './ConfigEditor'
@@ -77,14 +78,31 @@ describe('rule editor mapping', () => {
 })
 
 describe('settings helpers', () => {
-  it('dns patch fills listen defaults without touching other keys', () => {
+  it('dns patch migrates forwarder to transparent and preserves bypass_suffixes', () => {
     const before = { dns: { listen_port: 5353 }, other: 1 }
-    const next = patchConfig(before, dnsPatch(true, 'forwarder', '1.1.1.1'))
+    const next = patchConfig(before, dnsPatch(true, 'forwarder', '1.1.1.1', ['corp.example', 'cn']))
     expect(next).toEqual({
       other: 1,
-      dns: { enabled: true, mode: 'forwarder', upstream_host: '1.1.1.1', upstream_port: 53, listen_host: '127.0.0.2', listen_port: 5353 },
+      dns: {
+        enabled: true,
+        mode: 'transparent',
+        upstream_host: '1.1.1.1',
+        upstream_port: 53,
+        listen_host: '127.0.0.2',
+        listen_port: 5353,
+        bypass_suffixes: ['corp.example', 'cn'],
+      },
     })
     expect(before.dns).toEqual({ listen_port: 5353 })
+  })
+
+  it('parses and normalizes custom DNS bypass suffixes', () => {
+    expect(parseBypassSuffixes(' *.Corp.Example., .cn; intra.net \n CORP.EXAMPLE ')).toEqual([
+      'corp.example',
+      'cn',
+      'intra.net',
+    ])
+    expect(parseBypassSuffixes('  , * . ')).toEqual([])
   })
 
   it('log filter keeps warning and error lines', () => {
@@ -137,12 +155,15 @@ describe('proxy group form validation', () => {
 })
 
 describe('DNS status line', () => {
-  it('shows progress, TCP-only mode and the failure reason', () => {
+  it('shows transparent running, fallback, and failure reasons', () => {
     expect(dnsStatusText(undefined)).toBe('')
     expect(dnsStatusText({ state: 'off' })).toBe('')
     expect(dnsStatusText({ state: 'starting' })).toBe('启动中…')
-    expect(dnsStatusText({ state: 'running' })).toBe('运行中')
+    expect(dnsStatusText({ state: 'running' })).toBe('运行中（免改网卡）')
+    expect(dnsStatusText({ state: 'running', fallback: true })).toContain('回落本地 DNS')
     expect(dnsStatusText({ state: 'running', tcp_only: true })).toContain('仅经 TCP')
+    expect(dnsStatusText({ state: 'failed', error: 'windivert_required' })).toContain('WinDivert')
+    expect(dnsStatusText({ state: 'failed', error: 'dnscache_not_found' })).toContain('Dnscache')
     expect(dnsStatusText({ state: 'failed', error: 'proxy_unreachable' })).toContain('代理不可用')
     expect(dnsStatusText({ state: 'failed', error: 'something_new' })).toBe('启动失败：something_new')
   })

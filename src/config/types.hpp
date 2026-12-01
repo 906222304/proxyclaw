@@ -495,12 +495,12 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(UiConfig, window_width, window_h
 // ============================================================
 
 struct DnsConfig {
-    bool enabled = false;                       // Master DNS proxy switch
-    std::string mode = "forwarder";             // "forwarder" (future: "transparent")
+    bool enabled = false;                       // Master system DNS anti-pollution switch (default off)
+    std::string mode = "transparent";           // "transparent" (legacy "forwarder" migrates automatically)
     std::string upstream_host = "8.8.8.8";      // Upstream DNS server
     uint16_t upstream_port = 53;                // Upstream DNS port (fixed to 53 for now)
-    std::string listen_host = "127.0.0.2";      // Local listen address (forwarder mode)
-    uint16_t listen_port = 53;                  // Local listen port (forwarder mode)
+    std::string listen_host = "127.0.0.2";      // Legacy forwarder field (kept for config compatibility)
+    uint16_t listen_port = 53;                  // Legacy forwarder field (kept for config compatibility)
     std::vector<std::string> bypass_suffixes;   // Domains/suffixes resolved direct via local DNS
 };
 

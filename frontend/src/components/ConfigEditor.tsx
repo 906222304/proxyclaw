@@ -29,6 +29,8 @@ export function patchConfig(config: Config, patch: (c: Config) => void): Config 
 }
 
 const DNS_ERRORS: Record<string, string> = {
+  windivert_required: '透明系统 DNS 仅支持 WinDivert 模式（Hook 模式下被代理进程已自动接管 DNS）',
+  dnscache_not_found: '未检测到运行中的 Windows DNS Client (Dnscache) 服务',
   proxy_unreachable: '代理不可用（UDP 与 TCP 都无法连到上游 DNS）',
   no_interface: '没有可用的网络接口',
   backup_failed: '无法备份系统 DNS，未做修改',
@@ -42,7 +44,9 @@ export function dnsStatusText(s: DnsStatus | undefined): string {
   switch (s?.state) {
     case 'starting': return '启动中…'
     case 'stopping': return '正在关闭…'
-    case 'running': return s.tcp_only ? '运行中（代理不支持 UDP，仅经 TCP 转发）' : '运行中'
+    case 'running':
+      if (s.fallback) return '运行中（代理不可达，已自动回落本地 DNS）'
+      return s.tcp_only ? '运行中（仅经 TCP 转发）' : '运行中（免改网卡）'
     case 'failed': return `启动失败：${DNS_ERRORS[s.error ?? ''] ?? s.error ?? '未知错误'}`
     default: return ''
   }
@@ -55,13 +59,27 @@ export function dnsRecoveryText(recovery: DnsStatus['recovery']): string {
   return ''
 }
 
-export function dnsPatch(enabled: boolean, mode: string, upstream: string) {
+/** Parse comma/whitespace-separated domain suffixes into normalized unique entries. */
+export function parseBypassSuffixes(text: string): string[] {
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const part of text.split(/[,;\s]+/)) {
+    const norm = part.trim().replace(/^[*.]+/, '').replace(/\.+$/, '').toLowerCase()
+    if (!norm || seen.has(norm)) continue
+    seen.add(norm)
+    out.push(norm)
+  }
+  return out
+}
+
+export function dnsPatch(enabled: boolean, mode: string, upstream: string, bypassSuffixes?: string[]) {
   return (c: Config) => {
     const dns = { ...((c.dns ?? {}) as Obj) }
     dns.enabled = enabled
-    dns.mode = mode
+    dns.mode = !mode || mode === 'forwarder' ? 'transparent' : mode
     dns.upstream_host = upstream
     dns.upstream_port = 53
+    if (bypassSuffixes !== undefined) dns.bypass_suffixes = bypassSuffixes
     if (!dns.listen_host) dns.listen_host = '127.0.0.2'
     if (!dns.listen_port) dns.listen_port = 53
     c.dns = dns
@@ -131,14 +149,28 @@ export function ConfigEditor() {
   const { data: autostart = { enabled: false, start_minimized: false } } = useQuery(autostartQuery)
   const { data: dnsStatus } = useQuery(dnsStatusQuery)
   const { data: stats } = useQuery(statsQuery)
-  const effectiveDns = dnsStatus ?? stats?.dns
+  const effectiveDns: DnsStatus | undefined = stats?.dns
+    ? {
+        ...stats.dns,
+        ...(dnsStatus
+          ? {
+              state: dnsStatus.state,
+              fallback: dnsStatus.fallback ?? stats.dns.fallback,
+              error: dnsStatus.error,
+              recovery: dnsStatus.recovery ?? stats.dns.recovery,
+            }
+          : {}),
+      }
+    : dnsStatus
   const dnsText = dnsStatusText(effectiveDns)
+  const dnsCounts = stats?.dns ?? effectiveDns
 
   const ui = (config?.ui ?? {}) as Obj
   const dns = (config?.dns ?? {}) as Obj
   const closeToTray = (ui.close_to_tray as boolean | undefined) ?? true
   const dnsEnabled = !!dns.enabled
-  const dnsMode = (dns.mode as string) || 'forwarder'
+  const rawDnsMode = (dns.mode as string) || 'transparent'
+  const dnsMode = rawDnsMode === 'forwarder' ? 'transparent' : rawDnsMode
   const logLevel = (config?.log_level as string | undefined) ?? 'info'
   const interceptionMode = ((config?.interception as Obj | undefined)?.mode as string | undefined) === 'hook' ? 'hook' : 'windivert'
   const interceptionText = interceptionStatusText(interceptionMode, stats?.interception)
@@ -153,10 +185,17 @@ export function ConfigEditor() {
     : v6Probe.data.ipv6_available ? `可用（${v6Probe.data.total_ms ?? 0} ms）`
     : `不可用：${v6Probe.data.error ?? '未知错误'}${v6Probe.data.failed_stage === 'remote' || v6Probe.data.failed_stage === 'first_byte' ? '。已暂时阻断该代理的 IPv6，应用回落 IPv4' : ''}`
 
-  // Draft for the upstream text box; committed on change (blur / Enter).
-  const savedUpstream = (dns.upstream_host as string) || ''
+  // Drafts for upstream server & custom bypass suffixes; committed on blur / Enter.
+  const savedUpstream = (dns.upstream_host as string) || '8.8.8.8'
   const [upstreamDraft, setUpstreamDraft] = useState<string | null>(null)
   const upstreamValue = upstreamDraft ?? savedUpstream
+
+  const savedBypassList = Array.isArray(dns.bypass_suffixes)
+    ? (dns.bypass_suffixes as unknown[]).filter((x): x is string => typeof x === 'string')
+    : []
+  const savedBypassText = savedBypassList.join(', ')
+  const [bypassDraft, setBypassDraft] = useState<string | null>(null)
+  const bypassValue = bypassDraft ?? savedBypassText
 
   /** Fetch the latest config, apply `patch`, PUT it, refresh the cache. */
   const patch = useMutation({
@@ -221,11 +260,21 @@ export function ConfigEditor() {
     }
   }
 
-  const saveDns = (enabled = dnsEnabled, mode = dnsMode, upstream = upstreamValue) =>
-    patch.mutate({ fn: dnsPatch(enabled, mode, upstream), ok: 'DNS 设置已保存', fail: '保存 DNS 设置失败' }, {
-      // The backend applies DNS in the background; pick up "starting" now.
-      onSuccess: () => { void qc.invalidateQueries({ queryKey: queryKeys.dnsStatus }) },
-    })
+  const saveDns = (
+    enabled = dnsEnabled,
+    mode = dnsMode,
+    upstream = upstreamValue,
+    bypassSuffixes: string[] | undefined = undefined,
+  ) =>
+    patch.mutate(
+      { fn: dnsPatch(enabled, mode, upstream, bypassSuffixes), ok: 'DNS 设置已保存', fail: '保存 DNS 设置失败' },
+      {
+        onSuccess: () => {
+          void qc.invalidateQueries({ queryKey: queryKeys.dnsStatus })
+          void qc.invalidateQueries({ queryKey: queryKeys.stats })
+        },
+      },
+    )
 
   return (
     <div className="thin-scrollbar min-h-0 flex-1 overflow-auto">
@@ -318,55 +367,100 @@ export function ConfigEditor() {
               </div>
             </Row>
             <Row
-              title="DNS 代理"
-              description="通过代理转发 DNS 查询。"
-              hint="适用于系统 DNS 无法解析目标服务的情况。此模式会修改系统 DNS，影响整台电脑。"
+              title="系统 DNS 防污染"
+              description="免改网卡透明接管系统 DNS（WinDivert 模式，默认关闭，代理断开自动回落本地 DNS）。"
+              hint="默认关闭。开启后通过 WinDivert 透明拦截 Windows DNS Client (Dnscache) 的 UDP:53 查询并经默认代理组转发，完全不修改网卡配置、强退零残留。内网及自定义直连后缀走原本地 DNS，上游代理不可达时自动退回本地 DNS 不断网。被代理进程自身的 DNS（端口 53 与 Hook 解析）始终生效。"
             >
               <div className="flex items-center gap-3">
                 {dnsText && (
                   <span
                     data-testid="dns-status"
                     role="status"
-                    className={effectiveDns?.state === 'failed' ? 'text-xs text-destructive' : 'text-xs text-muted-foreground'}
+                    className={
+                      effectiveDns?.state === 'failed'
+                        ? 'text-xs text-destructive'
+                        : effectiveDns?.fallback
+                          ? 'text-xs text-warning'
+                          : 'text-xs text-muted-foreground'
+                    }
                   >
                     {dnsText}
                   </span>
                 )}
-                <Switch checked={dnsEnabled} aria-label="DNS 代理" onCheckedChange={v => saveDns(v)} />
+                <Switch
+                  checked={dnsEnabled}
+                  aria-label="系统 DNS 防污染"
+                  onCheckedChange={v => saveDns(v)}
+                />
               </div>
             </Row>
-            {dnsEnabled && (
-              <div className="space-y-2.5 py-3 pr-4 pl-9">
-                <div className="flex items-center gap-3">
-                  <label htmlFor={`${ids}-mode`} className="w-20 shrink-0 text-2xs text-muted-foreground">模式</label>
-                  <Select
-                    id={`${ids}-mode`}
-                    value={dnsMode}
-                    onValueChange={m => saveDns(dnsEnabled, m)}
-                    className="w-auto"
-                    options={[{ value: 'forwarder', label: '全局转发（系统 DNS → 127.0.0.2）' }]}
-                  />
-                </div>
-                <div className="flex items-center gap-3">
-                  <label htmlFor={`${ids}-up`} className="w-20 shrink-0 text-2xs text-muted-foreground">上游服务器</label>
+            <div className="space-y-2.5 py-3 pr-4 pl-9">
+              <div className="flex items-center gap-3">
+                <label htmlFor={`${ids}-up`} className="w-24 shrink-0 text-2xs text-muted-foreground">上游 DNS 服务器</label>
+                <Input
+                  id={`${ids}-up`}
+                  value={upstreamValue}
+                  onChange={e => setUpstreamDraft(e.target.value)}
+                  onBlur={() => {
+                    if (upstreamDraft !== null) {
+                      const trimmed = upstreamDraft.trim() || '8.8.8.8'
+                      if (trimmed !== savedUpstream) saveDns(dnsEnabled, dnsMode, trimmed)
+                      setUpstreamDraft(null)
+                    }
+                  }}
+                  onKeyDown={e => { if (e.key === 'Enter') e.currentTarget.blur() }}
+                  placeholder="8.8.8.8"
+                  className="tabular w-44"
+                />
+                <span className="tabular text-xs text-muted-foreground">:53</span>
+              </div>
+              <div className="flex items-start gap-3">
+                <label htmlFor={`${ids}-bypass`} className="w-24 shrink-0 pt-1.5 text-2xs text-muted-foreground">自定义直连后缀</label>
+                <div className="min-w-0 flex-1 space-y-1">
                   <Input
-                    id={`${ids}-up`}
-                    value={upstreamValue}
-                    onChange={e => setUpstreamDraft(e.target.value)}
+                    id={`${ids}-bypass`}
+                    data-testid="dns-bypass-suffixes"
+                    value={bypassValue}
+                    onChange={e => setBypassDraft(e.target.value)}
                     onBlur={() => {
-                      if (upstreamDraft !== null) {
-                        if (upstreamDraft !== savedUpstream) saveDns(dnsEnabled, dnsMode, upstreamDraft)
-                        setUpstreamDraft(null)
+                      if (bypassDraft !== null) {
+                        const parsed = parseBypassSuffixes(bypassDraft)
+                        const changed = parsed.length !== savedBypassList.length ||
+                          parsed.some((s, i) => s !== savedBypassList[i])
+                        if (changed) saveDns(dnsEnabled, dnsMode, upstreamValue, parsed)
+                        setBypassDraft(null)
                       }
                     }}
                     onKeyDown={e => { if (e.key === 'Enter') e.currentTarget.blur() }}
-                    placeholder="DNS 服务器地址"
-                    className="tabular w-44"
+                    placeholder="例如 corp.example, cn（逗号或空格分隔）"
+                    className="w-full"
                   />
-                  <span className="tabular text-xs text-muted-foreground">:53</span>
+                  <p className="text-2xs text-muted-foreground">
+                    始终直连本地 DNS。内置直连：单标签主机名、.local / .lan / .home.arpa / .internal / .localdomain 及反向解析。
+                  </p>
                 </div>
               </div>
-            )}
+              {(effectiveDns?.state === 'running' ||
+                (dnsCounts?.cache_hits ?? 0) > 0 ||
+                (dnsCounts?.proxied ?? 0) > 0 ||
+                (dnsCounts?.bypassed ?? 0) > 0 ||
+                (dnsCounts?.fallback_count ?? 0) > 0) && (
+                <div
+                  data-testid="dns-stats-counts"
+                  className="flex flex-wrap items-center gap-1.5 pt-0.5 text-2xs"
+                >
+                  <Badge tone="neutral" className="tabular">缓存命中 {dnsCounts?.cache_hits ?? 0}</Badge>
+                  <Badge tone="green" className="tabular">代理转发 {dnsCounts?.proxied ?? 0}</Badge>
+                  <Badge tone="neutral" className="tabular">直连放行 {dnsCounts?.bypassed ?? 0}</Badge>
+                  <Badge
+                    tone={(dnsCounts?.fallback_count ?? 0) > 0 || effectiveDns?.fallback ? 'amber' : 'neutral'}
+                    className="tabular"
+                  >
+                    断线回落 {dnsCounts?.fallback_count ?? 0}
+                  </Badge>
+                </div>
+              )}
+            </div>
             <Row
               title="IPv6"
               description="被代理进程的 IPv6 连接如何处理。"
@@ -459,7 +553,9 @@ function EngineStatusCard({ stats, dns }: { stats: Stats | undefined; dns: DnsSt
   const dnsBadge = !dns || dns.state === 'off'
     ? { tone: 'neutral' as const, label: '未启用' }
     : dns.state === 'running'
-      ? { tone: 'green' as const, label: dns.tcp_only ? '运行中 · 仅 TCP' : '运行中' }
+      ? dns.fallback
+        ? { tone: 'amber' as const, label: '回落本地' }
+        : { tone: 'green' as const, label: '运行中 · 免改网卡' }
       : dns.state === 'failed'
         ? { tone: 'red' as const, label: '启动失败' }
         : { tone: 'amber' as const, label: dns.state === 'starting' ? '启动中' : '关闭中' }
@@ -547,9 +643,11 @@ function EngineStatusCard({ stats, dns }: { stats: Stats | undefined; dns: DnsSt
           title="DNS 与恢复"
           description={dns?.state === 'failed'
             ? dnsStatusText(dns)
-            : dns?.state === 'running' && dns.listen
-              ? `监听 ${dns.listen}${dns.tcp_only ? '（仅经 TCP 转发）' : ''}`
-              : '系统 DNS 代理与异常退出自动恢复状态'}
+            : dns?.state === 'running'
+              ? dns.fallback
+                ? '代理不可达，系统 DNS 已自动回落本地原 DNS'
+                : '透明接管系统 Dnscache（免改网卡）'
+              : '仅按进程 DNS 防污染生效；系统 DNS 防污染未启用'}
         >
           <Badge tone={dnsBadge.tone}>{dnsBadge.label}</Badge>
         </Row>

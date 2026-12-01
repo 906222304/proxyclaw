@@ -163,6 +163,10 @@ public:
         policy_.set_bypass_suffixes(suffixes);
     }
 
+    void set_bypass_hosts(const std::vector<std::string>& hosts) {
+        policy_.set_bypass_hosts(hosts);
+    }
+
     [[nodiscard]] bool is_bypassed(std::string_view qname) const {
         return policy_.is_bypassed(qname);
     }

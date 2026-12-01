@@ -230,7 +230,12 @@ def test_diagnostics_export():
             summary = json.loads(zf.read("summary.json").decode("utf-8"))
             assert summary.get("schema_version") == 1, summary
             assert isinstance(summary.get("stats"), dict) and "tree_ready" in summary["stats"], summary
+            dns_stat = summary["stats"].get("dns")
+            assert isinstance(dns_stat, dict) and dns_stat.get("mode") == "transparent", dns_stat
+            for k in ("state", "fallback", "cache_hits", "proxied", "bypassed", "fallback_count"):
+                assert k in dns_stat, f"missing summary.stats.dns.{k}: {dns_stat}"
             sanitized = json.loads(zf.read("config.sanitized.json").decode("utf-8"))
+            assert isinstance((sanitized.get("dns") or {}).get("bypass_suffixes"), list), sanitized.get("dns")
             groups = sanitized.get("proxy_groups", [])
             matched = [g for g in groups if g.get("id") == created_id]
             assert len(matched) == 1, f"created group missing from sanitized config: {groups}"
@@ -1445,85 +1450,185 @@ def _wait_dns_state(pred, timeout=20.0):
     return state
 
 
-def _query_dns(server_ip, hostname='example.com', timeout=5.0):
-    """Raw UDP DNS A-query. Return True on response, False on timeout."""
-    import socket as sk
-    import struct
-
-    txid   = 0x1234
-    flags  = 0x0100  # standard query, recursion desired
-    header = struct.pack('!HHHHHH', txid, flags, 1, 0, 0, 0)
-    qname  = b''.join(bytes([len(p)]) + p.encode() for p in hostname.split('.')) + b'\x00'
-    query  = header + qname + struct.pack('!HH', 1, 1)  # A, IN
-
-    s = sk.socket(sk.AF_INET, sk.SOCK_DGRAM)
-    s.settimeout(timeout)
+def _flush_windows_dns_cache() -> None:
+    """Flush Windows Dnscache resolver cache so subsequent getaddrinfo hits UDP:53."""
     try:
-        s.sendto(query, (server_ip, 53))
-        data, _ = s.recvfrom(512)
-        return len(data) >= 12 and data[:2] == struct.pack('!H', txid)
-    except (sk.timeout, OSError):
-        return False
-    finally:
-        s.close()
+        ctypes.windll.dnsapi.DnsFlushResolverCache()
+    except Exception:
+        pass
 
 
-@test("DNS proxy enable/disable round-trip with system DNS swap")
+class _RejectingTcpServer:
+    """Instant-fail TCP proxy listener so fail-open completes in milliseconds."""
+
+    def __init__(self) -> None:
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(16)
+        self.port = self.sock.getsockname()[1]
+        self._stop = False
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        while not self._stop:
+            try:
+                conn, _ = self.sock.accept()
+                conn.close()
+            except OSError:
+                return
+
+    def close(self) -> None:
+        self._stop = True
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+@test("Transparent system DNS (adapter-free) round-trip, cache, bypass, and fail-open")
 def test_dns_proxy_roundtrip():
-    """Toggle dns.enabled via PUT /api/config and verify the full chain:
-      - system DNS gets swapped to 127.0.0.2 on enable
-      - forwarder on 127.0.0.2:53 actually answers a real query
-        (validates SOCKS5 UDP ASSOCIATE path is alive)
-      - system DNS gets restored on disable
+    """Toggle dns.enabled via PUT /api/config and verify v0.19 adapter-free system DNS:
+      - Windows NIC DNS servers remain completely untouched (127.0.0.2 never added)
+      - Dnscache UDP:53 resolves synthetic SOCKS5-only domain through default proxy
+      - Second resolution after OS cache flush hits ProxyClaw's TTL cache
+      - Custom dns.bypass_suffixes bypasses proxy directly to local DNS
+      - When default proxy dies, system DNS fails open to local DNS automatically
+      - Disabling leaves state == 'off' and NIC DNS untouched
     Cleans up unconditionally even on assertion failure."""
-    raw          = requests.get(f"{BASE}/config").json()
+    raw = requests.get(f"{BASE}/config").json()
     original_dns = dict(raw.get("dns") or {})
 
     initial_servers = _get_system_dns_servers()
     print(f"    system DNS before: {sorted(initial_servers) or '(empty)'}")
 
+    dead_proxy = None
     try:
-        # --- Enable ---
-        enable_cfg = dict(raw, dns=dict(original_dns, enabled=True))
+        # --- Enable transparent system DNS ---
+        enable_dns = dict(
+            original_dns,
+            enabled=True,
+            mode="transparent",
+            bypass_suffixes=["bypass.test"],
+        )
+        enable_cfg = dict(raw, dns=enable_dns)
         t0 = time.monotonic()
         r = requests.put(f"{BASE}/config", json=enable_cfg)
         put_ms = (time.monotonic() - t0) * 1000
         assert r.status_code == 200, f"PUT enable failed: {r.status_code} {r.text}"
-        # DNS starts in the background: the PUT does not wait for the
-        # SOCKS5 UDP ASSOCIATE / system DNS swap (v0.14 #7).
         print(f"    PUT enable took {put_ms:.0f} ms")
         assert put_ms < 1000, f"PUT enable blocked for {put_ms:.0f} ms"
+
         state = _wait_dns_state(lambda s: s.get("state") == "running")
         assert state.get("state") == "running", f"dns status never reached running: {state}"
+        assert state.get("mode") == "transparent", f"expected transparent mode: {state}"
+        assert state.get("fallback") is False, f"unexpected fallback on fresh enable: {state}"
+        assert isinstance(state.get("dnscache_pid"), int) and state["dnscache_pid"] > 0, state
 
-        servers_after_enable = _wait_system_dns(lambda s: "127.0.0.2" in s)
-        assert "127.0.0.2" in servers_after_enable, (
-            f"127.0.0.2 not in system DNS after enable: "
-            f"{sorted(servers_after_enable)} (was {sorted(initial_servers)})"
+        # Zero adapter mutation invariant!
+        servers_after_enable = _get_system_dns_servers()
+        assert "127.0.0.2" not in servers_after_enable, (
+            f"127.0.0.2 must NOT be added to NIC DNS in transparent mode: {sorted(servers_after_enable)}"
+        )
+        assert servers_after_enable == initial_servers, (
+            f"NIC DNS unexpectedly changed: before={sorted(initial_servers)} "
+            f"after={sorted(servers_after_enable)}"
         )
 
-        # The forwarder can bind a moment after the system DNS swap; give it a
-        # few query attempts instead of a single shot.
-        ok = any(_query_dns("127.0.0.2", "example.com", timeout=3.0) for _ in range(3))
-        assert ok, "DNS forwarder did not respond on 127.0.0.2:53 (3 x 3s)"
+        if RECORDER is not None:
+            RECORDER.take_dns_qnames()
+            before_proxied = state.get("proxied", 0)
+            before_hits = state.get("cache_hits", 0)
+            before_bypassed = state.get("bypassed", 0)
+
+            # 1) Synthetic domain resolvable ONLY through RECORDER via Dnscache interception.
+            _flush_windows_dns_cache()
+            infos = socket.getaddrinfo("sys-dns-via-socks.test", 80, socket.AF_INET)
+            ips = {item[4][0] for item in infos}
+            assert "198.51.100.43" in ips, f"synthetic domain did not resolve via proxy: {ips}"
+            seen_qnames = [q for q, _ in RECORDER.take_dns_qnames()]
+            assert "sys-dns-via-socks.test" in seen_qnames, (
+                f"RECORDER never saw sys-dns-via-socks.test: {seen_qnames}"
+            )
+            st_proxied = _wait_dns_state(lambda s: s.get("proxied", 0) > before_proxied)
+            assert st_proxied.get("proxied", 0) > before_proxied, st_proxied
+
+            # 2) Flush Windows OS DNS cache -> next query hits ProxyClaw's TTL DnsCache.
+            _flush_windows_dns_cache()
+            infos2 = socket.getaddrinfo("sys-dns-via-socks.test", 80, socket.AF_INET)
+            ips2 = {item[4][0] for item in infos2}
+            assert "198.51.100.43" in ips2, f"cached resolution mismatch: {ips2}"
+            seen_after_cache = [q for q, _ in RECORDER.take_dns_qnames()]
+            assert "sys-dns-via-socks.test" not in seen_after_cache, (
+                f"expected TTL cache hit, but upstream saw: {seen_after_cache}"
+            )
+            st_hit = _wait_dns_state(lambda s: s.get("cache_hits", 0) > before_hits)
+            assert st_hit.get("cache_hits", 0) > before_hits, st_hit
+
+            # 3) Custom bypass suffix routes directly to local DNS (never hits RECORDER).
+            _flush_windows_dns_cache()
+            try:
+                socket.getaddrinfo("router.bypass.test", 80, socket.AF_INET)
+            except OSError:
+                pass  # Expected NXDOMAIN from local DNS
+            seen_after_bypass = [q for q, _ in RECORDER.take_dns_qnames()]
+            assert "router.bypass.test" not in seen_after_bypass, (
+                f"bypassed suffix leaked to proxy: {seen_after_bypass}"
+            )
+            st_bypass = _wait_dns_state(lambda s: s.get("bypassed", 0) > before_bypassed)
+            assert st_bypass.get("bypassed", 0) > before_bypassed, st_bypass
+
+            # 4) Fail-open: point default proxy to an immediately-closing listener.
+            #    Local OS DNS must keep resolving public domains without outage, and
+            #    stats.dns.fallback must flip to True.
+            dead_proxy = _RejectingTcpServer()
+            broken_cfg = json.loads(json.dumps(enable_cfg))
+            broken_cfg["default_proxy"]["port"] = dead_proxy.port
+            for g in broken_cfg.get("proxy_groups", []):
+                if g.get("id") == 0:
+                    g["port"] = dead_proxy.port
+            r = requests.put(f"{BASE}/config", json=broken_cfg)
+            assert r.status_code == 200, f"PUT dead proxy failed: {r.status_code} {r.text}"
+            time.sleep(0.25)
+
+            _flush_windows_dns_cache()
+            failopen_infos = socket.getaddrinfo("one.one.one.one", 80, socket.AF_INET)
+            failopen_ips = {item[4][0] for item in failopen_infos}
+            assert failopen_ips, "public domain failed to resolve during proxy outage (fail-open broken)"
+            st_fb = _wait_dns_state(lambda s: s.get("fallback") is True and s.get("fallback_count", 0) >= 1)
+            assert st_fb.get("fallback") is True and st_fb.get("fallback_count", 0) >= 1, st_fb
+            print(f"    fail-open resolved one.one.one.one -> {sorted(failopen_ips)}, fallback_count={st_fb.get('fallback_count')}")
+
+            # 5) Restore working proxy and confirm transparent DNS recovers (fallback -> False).
+            r = requests.put(f"{BASE}/config", json=enable_cfg)
+            assert r.status_code == 200, f"PUT restore working proxy failed: {r.status_code} {r.text}"
+            time.sleep(0.25)
+            _flush_windows_dns_cache()
+            rec_infos = socket.getaddrinfo("sys-dns-via-socks.test", 80, socket.AF_INET)
+            assert "198.51.100.43" in {item[4][0] for item in rec_infos}, rec_infos
+            st_rec = _wait_dns_state(lambda s: s.get("fallback") is False)
+            assert st_rec.get("fallback") is False, st_rec
+        else:
+            # Attach mode against an external proxy: verify real resolution still works.
+            _flush_windows_dns_cache()
+            infos = socket.getaddrinfo("example.com", 80, socket.AF_INET)
+            assert infos, "example.com failed to resolve with transparent DNS enabled"
 
         # --- Disable ---
         disable_cfg = dict(raw, dns=dict(original_dns, enabled=False))
         r = requests.put(f"{BASE}/config", json=disable_cfg)
         assert r.status_code == 200, f"PUT disable failed: {r.status_code} {r.text}"
 
-        servers_after_disable = _wait_system_dns(lambda s: "127.0.0.2" not in s)
         state = _wait_dns_state(lambda s: s.get("state") == "off")
         assert state.get("state") == "off", f"dns status not off after disable: {state}"
-        assert "127.0.0.2" not in servers_after_disable, (
-            f"127.0.0.2 still in system DNS after disable: "
-            f"{sorted(servers_after_disable)}"
+        servers_after_disable = _get_system_dns_servers()
+        assert servers_after_disable == initial_servers, (
+            f"NIC DNS altered after disable: before={sorted(initial_servers)} "
+            f"after={sorted(servers_after_disable)}"
         )
-        if servers_after_disable != initial_servers:
-            print(f"    note: system DNS differs from initial "
-                  f"(initial={sorted(initial_servers)}, "
-                  f"now={sorted(servers_after_disable)})")
     finally:
+        if dead_proxy is not None:
+            dead_proxy.close()
         # Belt-and-suspenders: restore original config even on failure
         try:
             requests.put(f"{BASE}/config", json=raw, timeout=5)
@@ -1760,7 +1865,7 @@ def main() -> int:
             print("SKIP: --exe needs an elevated shell (WinDivert)")
             return 2
         from e2e_rule_policy import Socks5Server
-        RECORDER = Socks5Server()
+        RECORDER = Socks5Server(dns_overrides={"sys-dns-via-socks.test": "198.51.100.43"})
         proc, work = _launch(args.exe.resolve())
     rc = 1
     graceful_ok = True

@@ -134,11 +134,13 @@ public:
     DnsResolver(asio::io_context& ioc,
                 const proxy_group_table& groups,
                 const std::atomic<bool>* ipv6_block = nullptr,
+                const std::atomic<bool>* ipv6_proxy = nullptr,
                 size_t cache_capacity = 4096)
         : ioc_(ioc)
         , strand_(asio::make_strand(ioc))
         , groups_(groups)
         , ipv6_block_(ipv6_block)
+        , ipv6_proxy_(ipv6_proxy)
         , cache_(cache_capacity)
     {}
 
@@ -163,6 +165,18 @@ public:
 
     [[nodiscard]] bool is_bypassed(std::string_view qname) const {
         return policy_.is_bypassed(qname);
+    }
+
+    // Thread-safe synchronous bypass check that also updates resolver stats.
+    [[nodiscard]] bool check_bypass_and_count(std::string_view qname) {
+        if (!policy_.is_bypassed(qname)) return false;
+        bypassed_.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+
+    [[nodiscard]] bool is_ipv6_blocked_only() const noexcept {
+        return ipv6_block_ && ipv6_block_->load(std::memory_order_relaxed) &&
+               !(ipv6_proxy_ && ipv6_proxy_->load(std::memory_order_relaxed));
     }
 
     // Flush cached answers and drop group UDP sessions whose proxy endpoint
@@ -207,7 +221,7 @@ public:
 
         if (opts.strip_aaaa_when_ipv6_blocked &&
             qinfo->qtype == dns_wire::kTypeAAAA &&
-            ipv6_block_ && ipv6_block_->load(std::memory_order_relaxed)) {
+            is_ipv6_blocked_only()) {
             blocked_aaaa_.fetch_add(1, std::memory_order_relaxed);
             return DnsResolveResult{
                 DnsAction::blocked_aaaa,
@@ -291,10 +305,19 @@ public:
         bool want_v6 = true,
         bool check_bypass = true) {
         DnsHostResult out;
-        if (check_bypass && policy_.is_bypassed(host)) {
-            bypassed_.fetch_add(1, std::memory_order_relaxed);
+        if (check_bypass && check_bypass_and_count(host)) {
             out.action = DnsAction::bypass;
             out.rcode = 0;
+            co_return out;
+        }
+
+        std::vector<uint8_t> q4 = want_v4 ? dns_wire::build_query(host, dns_wire::kTypeA, 0x1234)
+                                          : std::vector<uint8_t>{};
+        std::vector<uint8_t> q6 = want_v6 ? dns_wire::build_query(host, dns_wire::kTypeAAAA, 0x1235)
+                                          : std::vector<uint8_t>{};
+        if (q4.empty() && q6.empty()) {
+            out.action = DnsAction::failed;
+            out.rcode = 1;  // FORMERR (invalid domain name)
             co_return out;
         }
 
@@ -302,35 +325,58 @@ public:
         opts.check_bypass = false;  // already checked above
         opts.for_udp = false;
 
-        bool any_ok = false;
+        bool real_ok = false;
+        bool saw_blocked_aaaa = false;
         uint32_t min_ttl = 0;
         auto merge = [&](const DnsResolveResult& r) {
             if (r.action == DnsAction::failed) return;
+            if (r.action == DnsAction::blocked_aaaa) {
+                saw_blocked_aaaa = true;
+                return;
+            }
             const auto parsed = dns_wire::extract_ips(r.wire);
             if (!parsed) return;
-            any_ok = true;
-            if (out.action == DnsAction::failed) out.action = r.action;
-            if (parsed->rcode == 0 || out.rcode != 0) out.rcode = parsed->rcode;
-            for (uint32_t ip : parsed->ipv4_host) out.ipv4_host.push_back(ip);
-            for (const auto& ip6 : parsed->ipv6) out.ipv6.push_back(ip6);
+            if (!real_ok) {
+                real_ok = true;
+                out.action = r.action;
+                out.rcode = parsed->rcode;
+            } else if (parsed->rcode == 0) {
+                out.rcode = 0;
+            }
+            for (uint32_t ip : parsed->ipv4_host) {
+                if (std::find(out.ipv4_host.begin(), out.ipv4_host.end(), ip) == out.ipv4_host.end())
+                    out.ipv4_host.push_back(ip);
+            }
+            for (const auto& ip6 : parsed->ipv6) {
+                if (std::find(out.ipv6.begin(), out.ipv6.end(), ip6) == out.ipv6.end())
+                    out.ipv6.push_back(ip6);
+            }
             if (parsed->ttl_sec > 0) {
                 min_ttl = min_ttl == 0 ? parsed->ttl_sec : (std::min)(min_ttl, parsed->ttl_sec);
             }
         };
 
-        if (want_v4) {
-            auto q4 = dns_wire::build_query(host, dns_wire::kTypeA, 0x1234);
-            if (!q4.empty()) merge(co_await async_resolve_wire(group_id, std::move(q4), opts));
+        if (!q4.empty() && !q6.empty()) {
+            using asio::experimental::awaitable_operators::operator&&;
+            auto [r4, r6] = co_await (
+                async_resolve_wire(group_id, std::move(q4), opts) &&
+                async_resolve_wire(group_id, std::move(q6), opts));
+            merge(r4);
+            merge(r6);
+        } else if (!q4.empty()) {
+            merge(co_await async_resolve_wire(group_id, std::move(q4), opts));
+        } else {
+            merge(co_await async_resolve_wire(group_id, std::move(q6), opts));
         }
-        if (want_v6) {
-            auto q6 = dns_wire::build_query(host, dns_wire::kTypeAAAA, 0x1235);
-            if (!q6.empty()) merge(co_await async_resolve_wire(group_id, std::move(q6), opts));
-        }
-        if (!any_ok) {
+
+        if (real_ok) {
+            out.ttl_sec = min_ttl;
+        } else if (!want_v4 && saw_blocked_aaaa) {
+            out.action = DnsAction::blocked_aaaa;
+            out.rcode = 0;
+        } else {
             out.action = DnsAction::failed;
             out.rcode = 2;
-        } else {
-            out.ttl_sec = min_ttl;
         }
         co_return out;
     }
@@ -952,6 +998,7 @@ private:
     asio::strand<asio::io_context::executor_type> strand_;
     const proxy_group_table& groups_;
     const std::atomic<bool>* ipv6_block_;
+    const std::atomic<bool>* ipv6_proxy_;
 
     DnsPolicy policy_;
     DnsCache  cache_;

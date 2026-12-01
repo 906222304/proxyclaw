@@ -5,9 +5,11 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstring>
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -133,6 +135,55 @@ void stop_cancels_stalled_drain_promptly() {
     CHECK(elapsed < 1500ms);
 }
 
+void dns_pipe_round_trip() {
+    using clew::hook::dns_pipe_server;
+    using clew::hook::dns_reply;
+    using clew::hook::dns_request;
+    using clew::hook::kDnsWantV4;
+
+    const std::wstring name = unique_pipe(L"dns");
+    dns_pipe_server srv(
+        [](const dns_request& req, DWORD client_pid) {
+            dns_reply rep{};
+            rep.magic = kMagic;
+            if (client_pid == GetCurrentProcessId() &&
+                static_cast<msg_type>(req.type) == msg_type::resolve_host &&
+                std::string_view(req.host, req.host_len) == "example.com") {
+                rep.verdict = static_cast<uint32_t>(verdict::proxy);
+                rep.v4_count = 1;
+                rep.v4[0][0] = 198;
+                rep.v4[0][1] = 51;
+                rep.v4[0][2] = 100;
+                rep.v4[0][3] = 42;
+            } else {
+                rep.verdict = static_cast<uint32_t>(verdict::direct);
+            }
+            return rep;
+        },
+        name, 1000);
+    CHECK(srv.start(4));
+
+    dns_request req{};
+    req.magic    = kMagic;
+    req.version  = kVersion;
+    req.type     = static_cast<uint32_t>(msg_type::resolve_host);
+    req.flags    = kDnsWantV4;
+    const char* host = "example.com";
+    req.host_len = static_cast<uint16_t>(std::strlen(host));
+    std::memcpy(req.host, host, req.host_len + 1);
+
+    dns_reply rep{};
+    DWORD got = 0;
+    const BOOL ok = CallNamedPipeW(name.c_str(), &req, sizeof(req), &rep, sizeof(rep), &got, 2000);
+    CHECK(ok && got == sizeof(rep));
+    CHECK(rep.magic == kMagic);
+    CHECK(static_cast<verdict>(rep.verdict) == verdict::proxy);
+    CHECK(rep.v4_count == 1 && rep.v6_count == 0);
+    CHECK(rep.v4[0][0] == 198 && rep.v4[0][1] == 51 && rep.v4[0][2] == 100 && rep.v4[0][3] == 42);
+    CHECK(srv.requests() == 1 && srv.rejected() == 0);
+    srv.stop();
+}
+
 } // namespace
 
 int main() {
@@ -140,6 +191,7 @@ int main() {
         {"100 CallNamedPipeW round-trips succeed without dropped replies", round_trip_calls},
         {"stalled client times out and frees the pipe worker", stalled_client_times_out_and_releases_worker},
         {"stop() cancels stalled drain waits promptly", stop_cancels_stalled_drain_promptly},
+        {"dns_pipe_server round-trips dns_request and dns_reply", dns_pipe_round_trip},
     };
     int failures = 0;
     for (const auto& [name, test] : cases) {

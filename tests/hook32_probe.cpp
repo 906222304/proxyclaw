@@ -90,6 +90,52 @@ int run_child_exe(const wchar_t* child_path) {
     return static_cast<int>(exit_code);
 }
 
+std::string resolve_v4_ansi(const char* host) {
+    ADDRINFOA hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = AI_CANONNAME;
+    PADDRINFOA res = nullptr;
+    if (getaddrinfo(host, "80", &hints, &res) != 0 || !res) return {};
+    std::string out;
+    for (PADDRINFOA cur = res; cur; cur = cur->ai_next) {
+        if (cur->ai_family == AF_INET && cur->ai_addr) {
+            char buf[INET_ADDRSTRLEN] = {};
+            const auto* in = reinterpret_cast<const sockaddr_in*>(cur->ai_addr);
+            if (inet_ntop(AF_INET, &in->sin_addr, buf, sizeof(buf))) {
+                out = buf;
+                break;
+            }
+        }
+    }
+    freeaddrinfo(res);
+    return out;
+}
+
+std::string resolve_v4_exw(const wchar_t* host) {
+    ADDRINFOEXW hints{};
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    PADDRINFOEXW res = nullptr;
+    if (GetAddrInfoExW(host, L"443", NS_DNS, nullptr, &hints, &res,
+                       nullptr, nullptr, nullptr, nullptr) != 0 || !res) {
+        return {};
+    }
+    std::string out;
+    for (PADDRINFOEXW cur = res; cur; cur = cur->ai_next) {
+        if (cur->ai_family == AF_INET && cur->ai_addr) {
+            char buf[INET_ADDRSTRLEN] = {};
+            const auto* in = reinterpret_cast<const sockaddr_in*>(cur->ai_addr);
+            if (inet_ntop(AF_INET, &in->sin_addr, buf, sizeof(buf))) {
+                out = buf;
+                break;
+            }
+        }
+    }
+    FreeAddrInfoExW(res);
+    return out;
+}
+
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -98,11 +144,14 @@ int wmain(int argc, wchar_t** argv) {
 
     bool connect_only = false;
     const wchar_t* child_path = nullptr;
+    const wchar_t* resolve_host = nullptr;
     for (int i = 1; i < argc; ++i) {
         if (std::wcscmp(argv[i], L"--connect-only") == 0) {
             connect_only = true;
         } else if (std::wcscmp(argv[i], L"--child") == 0 && i + 1 < argc) {
             child_path = argv[++i];
+        } else if (std::wcscmp(argv[i], L"--resolve") == 0 && i + 1 < argc) {
+            resolve_host = argv[++i];
         }
     }
 
@@ -125,12 +174,24 @@ int wmain(int argc, wchar_t** argv) {
 
     std::string peer;
     const bool http_ok = http_get("1.1.1.1", 80, peer);
+    std::string dns_ip;
+    std::string dns_ex_ip;
+    if (resolve_host) {
+        char narrow[256] = {};
+        if (WideCharToMultiByte(CP_UTF8, 0, resolve_host, -1, narrow, sizeof(narrow), nullptr, nullptr) > 0) {
+            dns_ip = resolve_v4_ansi(narrow);
+        }
+        dns_ex_ip = resolve_v4_exw(resolve_host);
+    }
     const int child_rc = child_path ? run_child_exe(child_path) : -2;
 
-    std::printf("{\"arch\":32,\"injected\":%s,\"peer\":\"%s\",\"http\":%s,\"child_rc\":%d}\n",
+    std::printf("{\"arch\":32,\"injected\":%s,\"peer\":\"%s\",\"http\":%s,"
+                "\"dns_ip\":\"%s\",\"dns_ex_ip\":\"%s\",\"child_rc\":%d}\n",
                 injected ? "true" : "false",
                 peer.c_str(),
                 http_ok ? "true" : "false",
+                dns_ip.c_str(),
+                dns_ex_ip.c_str(),
                 child_rc);
     std::fflush(stdout);
     WSACleanup();

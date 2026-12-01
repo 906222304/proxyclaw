@@ -45,12 +45,21 @@ UDP_ECHO_PORT = 5354
 class Socks5Server:
     """Minimal SOCKS5 CONNECT relay that records every requested destination."""
 
-    def __init__(self, auth: tuple[str, str] | None = None, refuse_udp: bool = False) -> None:
+    def __init__(
+        self,
+        auth: tuple[str, str] | None = None,
+        refuse_udp: bool = False,
+        dns_overrides: dict[str, str] | None = None,
+        http_mocks: dict[tuple[str, int], bytes] | None = None,
+    ) -> None:
         self.lock = threading.Lock()
         self.seen: list[tuple[str, int]] = []
         self.seen_udp: list[tuple[str, int]] = []
+        self.seen_dns_qnames: list[tuple[str, int]] = []
         self.auth = auth
         self.refuse_udp = refuse_udp
+        self.dns_overrides = {k.lower().rstrip("."): v for k, v in (dns_overrides or {}).items()}
+        self.http_mocks = dict(http_mocks or {})
         # When set, IPv6 (ATYP 4) CONNECTs are refused with this REP: a proxy
         # without IPv6 egress (ipv6.mode = proxy fallback, ipv6_egress.hpp).
         self.v6_rep: int | None = None
@@ -64,6 +73,42 @@ class Socks5Server:
         with self.lock:
             out, self.seen = self.seen, []
         return out
+
+    def take_dns_qnames(self) -> list[tuple[str, int]]:
+        with self.lock:
+            out, self.seen_dns_qnames = self.seen_dns_qnames, []
+        return out
+
+    @staticmethod
+    def _parse_dns_question(pkt: bytes) -> tuple[str, int, int] | None:
+        if len(pkt) < 17 or (pkt[2] & 0x80) != 0:
+            return None
+        pos = 12
+        labels: list[str] = []
+        while pos < len(pkt):
+            ln = pkt[pos]
+            pos += 1
+            if ln == 0:
+                break
+            if (ln & 0xC0) != 0 or pos + ln > len(pkt):
+                return None
+            labels.append(pkt[pos:pos + ln].decode("ascii", errors="replace"))
+            pos += ln
+        if pos + 4 > len(pkt):
+            return None
+        qtype = struct.unpack("!H", pkt[pos:pos + 2])[0]
+        return ".".join(labels).lower(), qtype, pos + 4
+
+    @staticmethod
+    def _build_dns_reply(query: bytes, qend: int, qtype: int, ip4: str) -> bytes:
+        hdr_id = query[:2]
+        question = query[12:qend]
+        if qtype == 1:
+            hdr = hdr_id + b"\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00"
+            ans = b"\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04" + socket.inet_aton(ip4)
+            return hdr + question + ans
+        hdr = hdr_id + b"\x81\x80\x00\x01\x00\x00\x00\x00\x00\x00"
+        return hdr + question
 
     def _accept(self) -> None:
         while True:
@@ -126,6 +171,11 @@ class Socks5Server:
                 return
             if atyp == 4 and self.v6_rep is not None:
                 conn.sendall(bytes([5, self.v6_rep, 0, 1]) + b"\x00" * 6)
+                return
+            if (host, port) in self.http_mocks:
+                conn.sendall(b"\x05\x00\x00\x01" + socket.inet_aton("0.0.0.0") + b"\x00\x00")
+                conn.recv(4096)
+                conn.sendall(self.http_mocks[(host, port)])
                 return
             if host == V6_PROBE_TARGET:
                 # /test-ipv6 probe target: answer as an HTTP server would.
@@ -196,6 +246,18 @@ class Socks5Server:
                                 # DNS rewriting and caching.
                                 relay.sendto(data[:10] + b"pc-echo:" + data[10:], client)
                                 continue
+                            if port == 53:
+                                parsed = self._parse_dns_question(data[10:])
+                                if parsed is not None:
+                                    qname, qtype, qend = parsed
+                                    with self.lock:
+                                        self.seen_dns_qnames.append((qname, qtype))
+                                    if qname in self.dns_overrides:
+                                        resp = self._build_dns_reply(
+                                            data[10:], qend, qtype, self.dns_overrides[qname]
+                                        )
+                                        relay.sendto(data[:10] + resp, client)
+                                        continue
                             out.sendto(data[10:], (host, port))
                         else:
                             data, src = out.recvfrom(65535)

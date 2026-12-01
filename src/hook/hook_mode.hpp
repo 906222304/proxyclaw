@@ -102,16 +102,23 @@ public:
 private:
     using key = inject_tracker::key;   // (pid, psn)
 
-    reply on_request(const request& req, DWORD client_pid);   // pipe threads
-    reply decide_connect(const request& req, DWORD pid);      // strand
-    reply decide_udp(const request& req, DWORD pid);          // strand
-    reply decide_child(DWORD parent, DWORD child);            // strand
-    reply on_child_failed(DWORD parent, DWORD child);         // strand
+    struct dns_pid_decision {
+        bool     proxied{false};
+        uint32_t group_id{0};
+    };
+
+    reply     on_request(const request& req, DWORD client_pid);           // pipe threads
+    dns_reply on_dns_request(const dns_request& req, DWORD client_pid);   // dns pipe threads
+    dns_pid_decision classify_dns_pid(DWORD pid);                         // strand
+    reply decide_connect(const request& req, DWORD pid);                  // strand
+    reply decide_udp(const request& req, DWORD pid);                      // strand
+    reply decide_child(DWORD parent, DWORD child);                        // strand
+    reply on_child_failed(DWORD parent, DWORD child);                     // strand
     void  record(const request& req, DWORD pid, decision_proto proto, DecisionRecord& rec);
     void  notify_status_changed();
 
-    void schedule_sweep();                                    // strand
-    void publish_wanted_now();                                // strand
+    void schedule_sweep();                                                // strand
+    void publish_wanted_now();                                            // strand
     void injector_loop(std::stop_token st);
 
     asio::io_context& ioc_;
@@ -134,6 +141,8 @@ private:
     std::atomic<uint16_t> port_v4_{0};
     std::atomic<uint16_t> port_v6_{0};
     std::unique_ptr<pipe_server> pipe_;
+    HANDLE dns_stop_event_{nullptr};
+    std::unique_ptr<dns_pipe_server> dns_pipe_;
     asio::steady_timer sweep_timer_;
     std::atomic<bool> running_{false};
     std::function<void()> on_status_changed_;
@@ -146,6 +155,7 @@ private:
 
     std::atomic<uint64_t> n_proxy_{0}, n_direct_{0}, n_block_{0},
                           n_udp_proxy_{0}, n_udp_direct_{0}, n_udp_block_{0},
+                          n_dns_proxied_{0}, n_dns_bypass_{0}, n_dns_direct_{0}, n_dns_failed_{0},
                           n_child_inject_{0}, n_child_skip_{0}, n_timeout_{0},
                           n_inject_ok_{0}, n_inject_skip_{0}, n_inject_fail_{0};
 };

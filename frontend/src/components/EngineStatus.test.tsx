@@ -225,4 +225,85 @@ describe('EngineStatusCard and config import', () => {
       clickSpy.mockRestore()
     }
   })
+
+  it('renders DNS failure banner below the row so the switch stays clickable in Hook mode', async () => {
+    routes = {
+      '/api/config': { ...baseConfig, interception: { mode: 'hook' }, dns: { enabled: true, mode: 'transparent', upstream_host: '8.8.8.8' } },
+      '/api/autostart': { enabled: false, start_minimized: false, location_trusted: true },
+      '/api/stats': {
+        hijacked_pids: 1,
+        auto_rules_count: 1,
+        tree_ready: true,
+        process_count: 80,
+        dns: { state: 'failed', error: 'windivert_required' },
+        interception: { mode: 'hook', active: true },
+        decisions: { written: 5, dropped: 0, capacity: 4096 },
+      },
+    }
+    await render()
+
+    const dnsSwitch = host.querySelector<HTMLButtonElement>('[role="switch"][aria-label="系统 DNS 防污染"]')!
+    const status = host.querySelector('[data-testid="dns-status"]')!
+    expect(dnsSwitch).not.toBeNull()
+    expect(status).not.toBeNull()
+    expect(status.getAttribute('role')).toBe('alert')
+    expect(status.textContent).toContain('透明系统 DNS 仅支持 WinDivert 模式')
+    // Must not share the right-hand Row control slot with the Switch (which crushed the title and clipped the switch).
+    expect(dnsSwitch.parentElement?.contains(status)).toBe(false)
+    // Existing enabled toggle must remain clickable so the user can turn it off.
+    expect(dnsSwitch.disabled).toBe(false)
+
+    act(() => { dnsSwitch.click() })
+    await flush()
+
+    expect(putCalls).toHaveLength(1)
+    expect((putCalls[0]!.body as { dns: { enabled: boolean } }).dns.enabled).toBe(false)
+  })
+
+  it('disables turning on WinDivert-only system DNS while already in Hook mode with DNS off', async () => {
+    routes = {
+      '/api/config': { ...baseConfig, interception: { mode: 'hook' }, dns: { enabled: false, mode: 'transparent' } },
+      '/api/autostart': { enabled: false, start_minimized: false, location_trusted: true },
+      '/api/stats': {
+        hijacked_pids: 0,
+        auto_rules_count: 0,
+        tree_ready: true,
+        process_count: 60,
+        dns: { state: 'off' },
+        interception: { mode: 'hook', active: true },
+        decisions: { written: 0, dropped: 0, capacity: 4096 },
+      },
+    }
+    await render()
+
+    const dnsSwitch = host.querySelector<HTMLButtonElement>('[role="switch"][aria-label="系统 DNS 防污染"]')!
+    expect(dnsSwitch.disabled).toBe(true)
+    expect(host.querySelector('[data-testid="dns-status"]')).toBeNull()
+    expect(host.textContent).toContain('Hook 模式下被代理进程已自动按进程接管 DNS')
+  })
+
+  it('renders interception status outside the Select control slot and allows pre-enabling DNS when switching back to WinDivert', async () => {
+    routes = {
+      '/api/config': { ...baseConfig, interception: { mode: 'windivert' }, dns: { enabled: false, mode: 'transparent' } },
+      '/api/autostart': { enabled: false, start_minimized: false, location_trusted: true },
+      '/api/stats': {
+        hijacked_pids: 0,
+        auto_rules_count: 0,
+        tree_ready: true,
+        process_count: 60,
+        dns: { state: 'off' },
+        interception: { mode: 'hook', active: true },
+        decisions: { written: 0, dropped: 0, capacity: 4096 },
+      },
+    }
+    await render()
+
+    const selectTrigger = host.querySelector('[aria-label="拦截方式"]')!
+    const status = host.querySelector('[data-testid="interception-status"]')!
+    expect(status.textContent).toContain('重启 ProxyClaw 后生效')
+    expect(selectTrigger.parentElement?.contains(status)).toBe(false)
+
+    const dnsSwitch = host.querySelector<HTMLButtonElement>('[role="switch"][aria-label="系统 DNS 防污染"]')!
+    expect(dnsSwitch.disabled).toBe(false)
+  })
 })

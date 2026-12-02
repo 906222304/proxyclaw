@@ -36,17 +36,17 @@ export function Row({ title, description, hint, children, className }: {
   className?: string
 }) {
   return (
-    <div className={cn('flex min-h-12 items-center justify-between gap-6 px-4 py-2', className)}>
-      <div className="min-w-0">
+    <div className={cn('flex min-h-12 items-center justify-between gap-4 px-4 py-2.5', className)}>
+      <div className="min-w-0 flex-1">
         <div className="flex items-center gap-1.5 text-sm font-medium">
-          {title}
+          <span className="min-w-0">{title}</span>
           {hint && (
             <Tooltip content={hint}>
-              <span tabIndex={0} aria-label="说明" className="text-faint hover:text-muted-foreground"><CircleHelp className="size-3.5" /></span>
+              <span tabIndex={0} aria-label="说明" className="shrink-0 text-faint hover:text-muted-foreground"><CircleHelp className="size-3.5" /></span>
             </Tooltip>
           )}
         </div>
-        {description && <div className="mt-0.5 truncate text-2xs text-muted-foreground">{description}</div>}
+        {description && <div className="mt-0.5 text-2xs text-muted-foreground">{description}</div>}
       </div>
       {children != null && <div className="flex shrink-0 items-center gap-2">{children}</div>}
     </div>

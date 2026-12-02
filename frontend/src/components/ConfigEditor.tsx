@@ -174,6 +174,10 @@ export function ConfigEditor() {
   const logLevel = (config?.log_level as string | undefined) ?? 'info'
   const interceptionMode = ((config?.interception as Obj | undefined)?.mode as string | undefined) === 'hook' ? 'hook' : 'windivert'
   const interceptionText = interceptionStatusText(interceptionMode, stats?.interception)
+  const hookModeOnly = stats?.interception
+    ? stats.interception.mode === 'hook' && interceptionMode === 'hook'
+    : interceptionMode === 'hook'
+  const canToggleSystemDns = dnsEnabled || !hookModeOnly
   const ipv6Raw = (config?.ipv6 as Obj | undefined)?.mode as string | undefined
   const ipv6Mode = ipv6Raw === 'direct' || ipv6Raw === 'proxy' ? ipv6Raw : 'block'
 
@@ -344,56 +348,63 @@ export function ConfigEditor() {
               description="如何接管被代理进程的连接。重启后生效。"
               hint="WinDivert 驱动：内核层拦截，覆盖 TCP 与 UDP，进程启动后的第一个连接也能接管。Hook 注入：不加载驱动，把 DLL 注入被代理的进程，在用户态改写 TCP 与 UDP 连接（支持 64 位与 32 位进程）；子进程在启动前注入，已在运行的进程约 1 秒内注入，注入前的连接直连。沙盒进程和只加载微软签名模块的进程不会被注入。"
             >
-              <div className="flex items-center gap-3">
-                {interceptionText && (
-                  <span
-                    data-testid="interception-status"
-                    role="status"
-                    className={stats?.interception?.active === false && stats.interception.mode === interceptionMode ? 'text-xs text-destructive' : 'text-xs text-muted-foreground'}
-                  >
-                    {interceptionText}
-                  </span>
-                )}
-                <Select
-                  value={interceptionMode}
-                  ariaLabel="拦截方式"
-                  onValueChange={m => patch.mutate({ fn: c => { c.interception = { ...((c.interception as Obj | undefined) ?? {}), mode: m } }, ok: '拦截方式已保存，重启后生效', fail: '保存拦截方式失败' })}
-                  className="w-auto"
-                  options={[
-                    { value: 'windivert', label: 'WinDivert 驱动' },
-                    { value: 'hook', label: 'Hook 注入' },
-                  ]}
-                />
-              </div>
+              <Select
+                value={interceptionMode}
+                ariaLabel="拦截方式"
+                onValueChange={m => patch.mutate({ fn: c => { c.interception = { ...((c.interception as Obj | undefined) ?? {}), mode: m } }, ok: '拦截方式已保存，重启后生效', fail: '保存拦截方式失败' })}
+                className="w-auto"
+                options={[
+                  { value: 'windivert', label: 'WinDivert 驱动' },
+                  { value: 'hook', label: 'Hook 注入' },
+                ]}
+              />
             </Row>
+            {interceptionText && (
+              <div
+                data-testid="interception-status"
+                role={stats?.interception?.active === false && stats.interception.mode === interceptionMode ? 'alert' : 'status'}
+                className={
+                  stats?.interception?.active === false && stats.interception.mode === interceptionMode
+                    ? 'bg-destructive-soft px-4 py-2 text-2xs font-medium text-destructive'
+                    : 'bg-info-soft px-4 py-2 text-2xs text-info'
+                }
+              >
+                {interceptionText}
+              </div>
+            )}
             <Row
               title="系统 DNS 防污染"
-              description="免改网卡透明接管系统 DNS（WinDivert 模式，默认关闭，代理断开自动回落本地 DNS）。"
+              description={
+                hookModeOnly
+                  ? 'Hook 模式下被代理进程已自动按进程接管 DNS；透明系统 DNS 仅支持 WinDivert 模式。'
+                  : '免改网卡透明接管系统 DNS（WinDivert 模式，默认关闭，代理断开自动回落本地 DNS）。'
+              }
               hint="默认关闭。开启后通过 WinDivert 透明拦截 Windows DNS Client (Dnscache) 的 UDP:53 查询并经默认代理组转发，完全不修改网卡配置、强退零残留。内网及自定义直连后缀走原本地 DNS，上游代理不可达时自动退回本地 DNS 不断网。被代理进程自身的 DNS（端口 53 与 Hook 解析）始终生效。"
             >
-              <div className="flex items-center gap-3">
-                {dnsText && (
-                  <span
-                    data-testid="dns-status"
-                    role="status"
-                    className={
-                      effectiveDns?.state === 'failed'
-                        ? 'text-xs text-destructive'
-                        : effectiveDns?.fallback
-                          ? 'text-xs text-warning'
-                          : 'text-xs text-muted-foreground'
-                    }
-                  >
-                    {dnsText}
-                  </span>
-                )}
-                <Switch
-                  checked={dnsEnabled}
-                  aria-label="系统 DNS 防污染"
-                  onCheckedChange={v => saveDns(v)}
-                />
-              </div>
+              <Switch
+                checked={dnsEnabled}
+                disabled={!canToggleSystemDns || patch.isPending}
+                aria-label="系统 DNS 防污染"
+                onCheckedChange={v => saveDns(v)}
+              />
             </Row>
+            {dnsText && (
+              <div
+                data-testid="dns-status"
+                role={effectiveDns?.state === 'failed' ? 'alert' : 'status'}
+                className={
+                  effectiveDns?.state === 'failed'
+                    ? 'bg-destructive-soft px-4 py-2 text-2xs font-medium text-destructive'
+                    : effectiveDns?.fallback
+                      ? 'bg-warning-soft px-4 py-2 text-2xs font-medium text-warning'
+                      : effectiveDns?.state === 'running'
+                        ? 'bg-success-soft px-4 py-2 text-2xs text-success'
+                        : 'bg-muted px-4 py-2 text-2xs text-muted-foreground'
+                }
+              >
+                {dnsText}
+              </div>
+            )}
             <div className="space-y-2.5 py-3 pr-4 pl-9">
               <div className="flex items-center gap-3">
                 <label htmlFor={`${ids}-up`} className="w-24 shrink-0 text-2xs text-muted-foreground">上游 DNS 服务器</label>
@@ -440,26 +451,50 @@ export function ConfigEditor() {
                   </p>
                 </div>
               </div>
-              {(effectiveDns?.state === 'running' ||
-                (dnsCounts?.cache_hits ?? 0) > 0 ||
-                (dnsCounts?.proxied ?? 0) > 0 ||
-                (dnsCounts?.bypassed ?? 0) > 0 ||
-                (dnsCounts?.fallback_count ?? 0) > 0) && (
-                <div
-                  data-testid="dns-stats-counts"
-                  className="flex flex-wrap items-center gap-1.5 pt-0.5 text-2xs"
-                >
-                  <Badge tone="neutral" className="tabular">缓存命中 {dnsCounts?.cache_hits ?? 0}</Badge>
-                  <Badge tone="green" className="tabular">代理转发 {dnsCounts?.proxied ?? 0}</Badge>
-                  <Badge tone="neutral" className="tabular">直连放行 {dnsCounts?.bypassed ?? 0}</Badge>
-                  <Badge
-                    tone={(dnsCounts?.fallback_count ?? 0) > 0 || effectiveDns?.fallback ? 'amber' : 'neutral'}
-                    className="tabular"
+              {(() => {
+                const resolver = stats?.dns_resolver
+                const hookDns = stats?.interception?.mode === 'hook' ? stats.interception.hook : undefined
+                const hookResolved = hookDns?.dns_resolve_proxied ?? 0
+                const totalCacheHits = Math.max(resolver?.cache_hits ?? 0, dnsCounts?.cache_hits ?? 0)
+                const totalProxied = Math.max(
+                  (resolver?.proxied_udp ?? 0) + (resolver?.proxied_tcp ?? 0),
+                  dnsCounts?.proxied ?? 0,
+                )
+                const totalBypassed = Math.max(resolver?.bypassed ?? 0, dnsCounts?.bypassed ?? 0)
+                const fallbackCount = dnsCounts?.fallback_count ?? 0
+                const showFallback = effectiveDns?.state === 'running' || fallbackCount > 0 || !!effectiveDns?.fallback
+                if (
+                  effectiveDns?.state !== 'running' &&
+                  hookResolved === 0 &&
+                  totalCacheHits === 0 &&
+                  totalProxied === 0 &&
+                  totalBypassed === 0 &&
+                  fallbackCount === 0
+                ) {
+                  return null
+                }
+                return (
+                  <div
+                    data-testid="dns-stats-counts"
+                    className="flex flex-wrap items-center gap-1.5 pt-0.5 text-2xs"
                   >
-                    断线回落 {dnsCounts?.fallback_count ?? 0}
-                  </Badge>
-                </div>
-              )}
+                    {hookResolved > 0 && (
+                      <Badge tone="blue" className="tabular">Hook 解析 {hookResolved}</Badge>
+                    )}
+                    <Badge tone="green" className="tabular">代理转发 {totalProxied}</Badge>
+                    <Badge tone="neutral" className="tabular">缓存命中 {totalCacheHits}</Badge>
+                    <Badge tone="neutral" className="tabular">直连放行 {totalBypassed}</Badge>
+                    {showFallback && (
+                      <Badge
+                        tone={fallbackCount > 0 || effectiveDns?.fallback ? 'amber' : 'neutral'}
+                        className="tabular"
+                      >
+                        断线回落 {fallbackCount}
+                      </Badge>
+                    )}
+                  </div>
+                )
+              })()}
             </div>
             <Row
               title="IPv6"
@@ -479,12 +514,26 @@ export function ConfigEditor() {
               />
             </Row>
             {ipv6Mode === 'proxy' && (
-              <Row title="检测代理 IPv6" description="经默认代理连接一个 IPv6 地址，确认代理能访问 IPv6。">
-                <div className="flex items-center gap-3">
-                  {v6ProbeText && <span data-testid="ipv6-probe-result" className="text-xs text-muted-foreground">{v6ProbeText}</span>}
+              <>
+                <Row title="检测代理 IPv6" description="经默认代理连接一个 IPv6 地址，确认代理能访问 IPv6。">
                   <Button size="sm" disabled={v6Probe.isPending} onClick={() => v6Probe.mutate()}>检测</Button>
-                </div>
-              </Row>
+                </Row>
+                {v6ProbeText && (
+                  <div
+                    data-testid="ipv6-probe-result"
+                    role={v6Probe.isError || (v6Probe.data && !v6Probe.data.ipv6_available) ? 'alert' : 'status'}
+                    className={
+                      v6Probe.isError || (v6Probe.data && !v6Probe.data.ipv6_available)
+                        ? 'bg-destructive-soft px-4 py-2 text-2xs text-destructive'
+                        : v6Probe.data?.ipv6_available
+                          ? 'bg-success-soft px-4 py-2 text-2xs text-success'
+                          : 'bg-muted px-4 py-2 text-2xs text-muted-foreground'
+                    }
+                  >
+                    {v6ProbeText}
+                  </div>
+                )}
+              </>
             )}
           </Card>
         </section>
@@ -550,8 +599,20 @@ function EngineStatusCard({ stats, dns }: { stats: Stats | undefined; dns: DnsSt
     : []
 
   const recoveryMsg = dnsRecoveryText(dns?.recovery)
+  const perProcessDnsActive = ic?.active === true
+  const resolver = stats?.dns_resolver
+  const resolverProxied = (resolver?.proxied_udp ?? 0) + (resolver?.proxied_tcp ?? 0)
+  const hookDnsProxied = ic?.mode === 'hook' ? (ic.hook?.dns_resolve_proxied ?? 0) : 0
+  const dnsSummaryParts: string[] = []
+  if (hookDnsProxied > 0) dnsSummaryParts.push(`Hook 解析 ${hookDnsProxied}`)
+  if (resolverProxied > 0) dnsSummaryParts.push(`代理转发 ${resolverProxied}`)
+  if ((resolver?.cache_hits ?? 0) > 0) dnsSummaryParts.push(`缓存命中 ${resolver!.cache_hits}`)
+  const dnsSummarySuffix = dnsSummaryParts.length > 0 ? ` · ${dnsSummaryParts.join(' / ')}` : ''
+
   const dnsBadge = !dns || dns.state === 'off'
-    ? { tone: 'neutral' as const, label: '未启用' }
+    ? perProcessDnsActive
+      ? { tone: 'green' as const, label: '按进程运行中' }
+      : { tone: 'neutral' as const, label: '未启用' }
     : dns.state === 'running'
       ? dns.fallback
         ? { tone: 'amber' as const, label: '回落本地' }
@@ -559,6 +620,18 @@ function EngineStatusCard({ stats, dns }: { stats: Stats | undefined; dns: DnsSt
       : dns.state === 'failed'
         ? { tone: 'red' as const, label: '启动失败' }
         : { tone: 'amber' as const, label: dns.state === 'starting' ? '启动中' : '关闭中' }
+
+  const dnsDesc = dns?.state === 'failed'
+    ? dnsStatusText(dns)
+    : dns?.state === 'running'
+      ? dns.fallback
+        ? '代理不可达，系统 DNS 已自动回落本地原 DNS'
+        : `透明接管系统 Dnscache（免改网卡）${dnsSummarySuffix}`
+      : perProcessDnsActive
+        ? ic?.mode === 'hook'
+          ? `按进程 DNS 已生效（getaddrinfo + 53 端口）${dnsSummarySuffix}`
+          : `按进程 DNS（53 端口）已生效；系统 DNS 防污染未启用${dnsSummarySuffix}`
+        : '仅按进程 DNS 防污染生效；系统 DNS 防污染未启用'
 
   const decisions = stats?.decisions
   const lateProxied = stats?.tcp_syn_parking?.socket?.late_rejected_proxied ?? 0
@@ -639,17 +712,8 @@ function EngineStatusCard({ stats, dns }: { stats: Stats | undefined; dns: DnsSt
             {stats == null ? '读取中' : stats.tree_ready ? '就绪' : '同步中'}
           </Badge>
         </Row>
-        <Row
-          title="DNS 与恢复"
-          description={dns?.state === 'failed'
-            ? dnsStatusText(dns)
-            : dns?.state === 'running'
-              ? dns.fallback
-                ? '代理不可达，系统 DNS 已自动回落本地原 DNS'
-                : '透明接管系统 Dnscache（免改网卡）'
-              : '仅按进程 DNS 防污染生效；系统 DNS 防污染未启用'}
-        >
-          <Badge tone={dnsBadge.tone}>{dnsBadge.label}</Badge>
+        <Row title="DNS 与恢复" description={dnsDesc}>
+          <Badge data-testid="engine-dns-badge" tone={dnsBadge.tone}>{dnsBadge.label}</Badge>
         </Row>
         {recoveryMsg && (
           <div
@@ -823,12 +887,12 @@ function RawConfig({ config }: { config: Config | undefined }) {
   return (
     <section className="flex flex-col">
       <div className="mb-2 flex items-center justify-between gap-3 px-1">
-        <div className="flex items-center gap-2">
-          <h2 className="text-2xs font-semibold text-muted-foreground">配置文件</h2>
+        <div className="flex min-w-0 items-center gap-2">
+          <h2 className="shrink-0 text-2xs font-semibold text-muted-foreground">配置文件</h2>
           {dirty && <Badge tone="amber">尚未保存</Badge>}
-          {message && <span className={message.ok ? 'text-xs text-success' : 'text-xs text-destructive'}>{message.text}</span>}
+          {message && <span className={message.ok ? 'truncate text-xs text-success' : 'truncate text-xs text-destructive'}>{message.text}</span>}
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex shrink-0 items-center gap-2">
           <Button size="sm" variant="primary" disabled={save.isPending || loadError !== null || !dirty} onClick={doSave}>
             <Save /> {save.isPending ? '正在保存…' : '保存并重新加载'}
           </Button>

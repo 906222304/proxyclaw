@@ -70,4 +70,12 @@ using process_key = std::pair<uint32_t, uint64_t>;  // (pid, psn)
 using status_map = std::map<process_key, inject_status>;
 using status_provider = std::function<status_map()>;
 
+// Win32 OpenProcess returns ERROR_INVALID_PARAMETER (87) when the target PID
+// has already exited before the 1 s sweep opens it. Distinguishing that from
+// ERROR_ACCESS_DENIED (5) keeps short-lived children (conhost, where, cmd)
+// from spamming open_failed warnings and inflating inject_failed.
+inline constexpr bool is_exited_open_process_error(uint32_t win32_error) noexcept {
+    return win32_error == 87u; // ERROR_INVALID_PARAMETER
+}
+
 } // namespace clew::hook

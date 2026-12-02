@@ -306,4 +306,57 @@ describe('EngineStatusCard and config import', () => {
     const dnsSwitch = host.querySelector<HTMLButtonElement>('[role="switch"][aria-label="系统 DNS 防污染"]')!
     expect(dnsSwitch.disabled).toBe(false)
   })
+
+  it('shows active per-process DNS badge and live resolver/Hook counts when system DNS is off', async () => {
+    routes = {
+      '/api/config': { ...baseConfig, interception: { mode: 'hook' }, dns: { enabled: false, mode: 'transparent' } },
+      '/api/autostart': { enabled: false, start_minimized: false, location_trusted: true },
+      '/api/stats': {
+        hijacked_pids: 10,
+        auto_rules_count: 3,
+        tree_ready: true,
+        process_count: 120,
+        dns: { state: 'off', mode: 'transparent', cache_hits: 0, proxied: 0, bypassed: 0, fallback_count: 0 },
+        dns_resolver: {
+          cache_entries: 59,
+          cache_capacity: 4096,
+          cache_hits: 278,
+          proxied_udp: 132,
+          proxied_tcp: 9,
+          bypassed: 0,
+          blocked_aaaa: 264,
+          failed: 1,
+          tcp_fallbacks: 10,
+        },
+        interception: {
+          mode: 'hook',
+          active: true,
+          hook: {
+            injected: 118,
+            live_injected: 53,
+            dns_pipe_requests: 264,
+            dns_resolve_proxied: 264,
+            dns_resolve_bypass: 0,
+            dns_resolve_failed: 0,
+          },
+        },
+        decisions: { written: 944, dropped: 0, capacity: 16384 },
+      },
+    }
+    await render()
+
+    const badge = host.querySelector('[data-testid="engine-dns-badge"]')!
+    expect(badge.textContent).toBe('按进程运行中')
+    const card = host.querySelector('[data-testid="engine-status-card"]')!
+    expect(card.textContent).toContain('Hook 解析 264')
+    expect(card.textContent).toContain('代理转发 141')
+    expect(card.textContent).toContain('缓存命中 278')
+
+    const counts = host.querySelector('[data-testid="dns-stats-counts"]')!
+    expect(counts).not.toBeNull()
+    expect(counts.textContent).toContain('Hook 解析 264')
+    expect(counts.textContent).toContain('代理转发 141')
+    expect(counts.textContent).toContain('缓存命中 278')
+    expect(counts.textContent).not.toContain('断线回落')
+  })
 })

@@ -26,6 +26,7 @@
 #include <string>
 #include <vector>
 
+#include "hook/hook_status.hpp"
 #ifdef _WIN64
 #include "hook/pe32_export.hpp"
 #endif
@@ -34,7 +35,8 @@ namespace clew::hook {
 
 enum class inject_result {
     ok,
-    open_failed,     // gone, protected, or access denied
+    exited,          // process already exited before or during injection
+    open_failed,     // protected or access denied
     wow64,           // 32-bit process (when proxyclaw_hook32.dll unavailable)
     restricted,      // AppContainer / low integrity
     signed_only,     // binary signature mitigation
@@ -44,6 +46,7 @@ enum class inject_result {
 inline const char* inject_result_name(inject_result r) {
     switch (r) {
     case inject_result::ok:          return "ok";
+    case inject_result::exited:      return "exited";
     case inject_result::open_failed: return "open_failed";
     case inject_result::wow64:       return "wow64";
     case inject_result::restricted:  return "restricted";
@@ -147,19 +150,29 @@ inline LPTHREAD_START_ROUTINE find_wow64_loadlibraryw(HANDLE process) {
     return nullptr;
 }
 
+inline bool process_has_exited(HANDLE process) noexcept {
+    DWORD exit_code = STILL_ACTIVE;
+    return GetExitCodeProcess(process, &exit_code) && exit_code != STILL_ACTIVE;
+}
+
 inline inject_result inject_into(DWORD pid, const std::wstring& dll64_path,
                                  const std::wstring& dll32_path = {}) {
     HANDLE process = OpenProcess(PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION |
                                  PROCESS_VM_OPERATION | PROCESS_VM_WRITE | PROCESS_VM_READ,
                                  FALSE, pid);
-    if (!process) return inject_result::open_failed;
+    if (!process) {
+        return is_exited_open_process_error(GetLastError())
+                   ? inject_result::exited
+                   : inject_result::open_failed;
+    }
     inject_result result = inject_result::failed;
     do {
-        if (process_is_restricted(process))        { result = inject_result::restricted; break; }
+        if (process_has_exited(process))             { result = inject_result::exited; break; }
+        if (process_is_restricted(process))          { result = inject_result::restricted; break; }
         if (process_requires_signed_images(process)) { result = inject_result::signed_only; break; }
 
         const bool is_wow64 = process_is_wow64(process);
-        if (is_wow64 && dll32_path.empty())        { result = inject_result::wow64; break; }
+        if (is_wow64 && dll32_path.empty())          { result = inject_result::wow64; break; }
 
         const std::wstring& dll_path = is_wow64 ? dll32_path : dll64_path;
         LPTHREAD_START_ROUTINE load = nullptr;
@@ -198,6 +211,9 @@ inline inject_result inject_into(DWORD pid, const std::wstring& dll64_path,
             VirtualFreeEx(process, remote, 0, MEM_RELEASE);
         }
     } while (false);
+    if (result == inject_result::failed && process_has_exited(process)) {
+        result = inject_result::exited;
+    }
     CloseHandle(process);
     return result;
 }

@@ -451,26 +451,50 @@ export function ConfigEditor() {
                   </p>
                 </div>
               </div>
-              {(effectiveDns?.state === 'running' ||
-                (dnsCounts?.cache_hits ?? 0) > 0 ||
-                (dnsCounts?.proxied ?? 0) > 0 ||
-                (dnsCounts?.bypassed ?? 0) > 0 ||
-                (dnsCounts?.fallback_count ?? 0) > 0) && (
-                <div
-                  data-testid="dns-stats-counts"
-                  className="flex flex-wrap items-center gap-1.5 pt-0.5 text-2xs"
-                >
-                  <Badge tone="neutral" className="tabular">缓存命中 {dnsCounts?.cache_hits ?? 0}</Badge>
-                  <Badge tone="green" className="tabular">代理转发 {dnsCounts?.proxied ?? 0}</Badge>
-                  <Badge tone="neutral" className="tabular">直连放行 {dnsCounts?.bypassed ?? 0}</Badge>
-                  <Badge
-                    tone={(dnsCounts?.fallback_count ?? 0) > 0 || effectiveDns?.fallback ? 'amber' : 'neutral'}
-                    className="tabular"
+              {(() => {
+                const resolver = stats?.dns_resolver
+                const hookDns = stats?.interception?.mode === 'hook' ? stats.interception.hook : undefined
+                const hookResolved = hookDns?.dns_resolve_proxied ?? 0
+                const totalCacheHits = Math.max(resolver?.cache_hits ?? 0, dnsCounts?.cache_hits ?? 0)
+                const totalProxied = Math.max(
+                  (resolver?.proxied_udp ?? 0) + (resolver?.proxied_tcp ?? 0),
+                  dnsCounts?.proxied ?? 0,
+                )
+                const totalBypassed = Math.max(resolver?.bypassed ?? 0, dnsCounts?.bypassed ?? 0)
+                const fallbackCount = dnsCounts?.fallback_count ?? 0
+                const showFallback = effectiveDns?.state === 'running' || fallbackCount > 0 || !!effectiveDns?.fallback
+                if (
+                  effectiveDns?.state !== 'running' &&
+                  hookResolved === 0 &&
+                  totalCacheHits === 0 &&
+                  totalProxied === 0 &&
+                  totalBypassed === 0 &&
+                  fallbackCount === 0
+                ) {
+                  return null
+                }
+                return (
+                  <div
+                    data-testid="dns-stats-counts"
+                    className="flex flex-wrap items-center gap-1.5 pt-0.5 text-2xs"
                   >
-                    断线回落 {dnsCounts?.fallback_count ?? 0}
-                  </Badge>
-                </div>
-              )}
+                    {hookResolved > 0 && (
+                      <Badge tone="blue" className="tabular">Hook 解析 {hookResolved}</Badge>
+                    )}
+                    <Badge tone="green" className="tabular">代理转发 {totalProxied}</Badge>
+                    <Badge tone="neutral" className="tabular">缓存命中 {totalCacheHits}</Badge>
+                    <Badge tone="neutral" className="tabular">直连放行 {totalBypassed}</Badge>
+                    {showFallback && (
+                      <Badge
+                        tone={fallbackCount > 0 || effectiveDns?.fallback ? 'amber' : 'neutral'}
+                        className="tabular"
+                      >
+                        断线回落 {fallbackCount}
+                      </Badge>
+                    )}
+                  </div>
+                )
+              })()}
             </div>
             <Row
               title="IPv6"
@@ -575,8 +599,20 @@ function EngineStatusCard({ stats, dns }: { stats: Stats | undefined; dns: DnsSt
     : []
 
   const recoveryMsg = dnsRecoveryText(dns?.recovery)
+  const perProcessDnsActive = ic?.active === true
+  const resolver = stats?.dns_resolver
+  const resolverProxied = (resolver?.proxied_udp ?? 0) + (resolver?.proxied_tcp ?? 0)
+  const hookDnsProxied = ic?.mode === 'hook' ? (ic.hook?.dns_resolve_proxied ?? 0) : 0
+  const dnsSummaryParts: string[] = []
+  if (hookDnsProxied > 0) dnsSummaryParts.push(`Hook 解析 ${hookDnsProxied}`)
+  if (resolverProxied > 0) dnsSummaryParts.push(`代理转发 ${resolverProxied}`)
+  if ((resolver?.cache_hits ?? 0) > 0) dnsSummaryParts.push(`缓存命中 ${resolver!.cache_hits}`)
+  const dnsSummarySuffix = dnsSummaryParts.length > 0 ? ` · ${dnsSummaryParts.join(' / ')}` : ''
+
   const dnsBadge = !dns || dns.state === 'off'
-    ? { tone: 'neutral' as const, label: '未启用' }
+    ? perProcessDnsActive
+      ? { tone: 'green' as const, label: '按进程运行中' }
+      : { tone: 'neutral' as const, label: '未启用' }
     : dns.state === 'running'
       ? dns.fallback
         ? { tone: 'amber' as const, label: '回落本地' }
@@ -584,6 +620,18 @@ function EngineStatusCard({ stats, dns }: { stats: Stats | undefined; dns: DnsSt
       : dns.state === 'failed'
         ? { tone: 'red' as const, label: '启动失败' }
         : { tone: 'amber' as const, label: dns.state === 'starting' ? '启动中' : '关闭中' }
+
+  const dnsDesc = dns?.state === 'failed'
+    ? dnsStatusText(dns)
+    : dns?.state === 'running'
+      ? dns.fallback
+        ? '代理不可达，系统 DNS 已自动回落本地原 DNS'
+        : `透明接管系统 Dnscache（免改网卡）${dnsSummarySuffix}`
+      : perProcessDnsActive
+        ? ic?.mode === 'hook'
+          ? `按进程 DNS 已生效（getaddrinfo + 53 端口）${dnsSummarySuffix}`
+          : `按进程 DNS（53 端口）已生效；系统 DNS 防污染未启用${dnsSummarySuffix}`
+        : '仅按进程 DNS 防污染生效；系统 DNS 防污染未启用'
 
   const decisions = stats?.decisions
   const lateProxied = stats?.tcp_syn_parking?.socket?.late_rejected_proxied ?? 0
@@ -664,17 +712,8 @@ function EngineStatusCard({ stats, dns }: { stats: Stats | undefined; dns: DnsSt
             {stats == null ? '读取中' : stats.tree_ready ? '就绪' : '同步中'}
           </Badge>
         </Row>
-        <Row
-          title="DNS 与恢复"
-          description={dns?.state === 'failed'
-            ? dnsStatusText(dns)
-            : dns?.state === 'running'
-              ? dns.fallback
-                ? '代理不可达，系统 DNS 已自动回落本地原 DNS'
-                : '透明接管系统 Dnscache（免改网卡）'
-              : '仅按进程 DNS 防污染生效；系统 DNS 防污染未启用'}
-        >
-          <Badge tone={dnsBadge.tone}>{dnsBadge.label}</Badge>
+        <Row title="DNS 与恢复" description={dnsDesc}>
+          <Badge data-testid="engine-dns-badge" tone={dnsBadge.tone}>{dnsBadge.label}</Badge>
         </Row>
         {recoveryMsg && (
           <div

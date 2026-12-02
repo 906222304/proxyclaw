@@ -233,6 +233,11 @@ export interface HookStats {
   children_injected?: number
   live_injected?: number
   skip_reasons?: HookSkipReasons
+  dns_pipe_requests?: number
+  dns_resolve_proxied?: number
+  dns_resolve_bypass?: number
+  dns_resolve_direct?: number
+  dns_resolve_failed?: number
 }
 
 export interface InterceptionStatus {

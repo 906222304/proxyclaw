@@ -179,6 +179,11 @@ static void status_tracking_and_counts() {
     CHECK(tr.prune({p1}, b2.gen));
     const auto c2 = tr.count_statuses();
     CHECK(c2.injected == 1 && c2.restricted == 0 && c2.signed_only == 0 && c2.failed == 0);
+
+    // Exited PIDs return ERROR_INVALID_PARAMETER (87); live protected PIDs return ERROR_ACCESS_DENIED (5).
+    CHECK(clew::hook::is_exited_open_process_error(87u));
+    CHECK(!clew::hook::is_exited_open_process_error(5u));
+    CHECK(!clew::hook::is_exited_open_process_error(0u));
 }
 
 static void wr16(std::vector<uint8_t>& buf, uint32_t off, uint16_t v) {

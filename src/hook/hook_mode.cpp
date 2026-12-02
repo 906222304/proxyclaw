@@ -642,9 +642,14 @@ void mode::injector_loop(std::stop_token st) {
                 if (tracker_.is_done(k)) continue;
             }
             const auto r = inject_into(k.first, dll_path_, dll32_path_);
+            if (r == inject_result::exited) {
+                PC_LOG_DEBUG("[HOOK] PID {} exited before injection", k.first);
+                continue;
+            }
             const auto status = [](inject_result res) noexcept {
                 switch (res) {
                 case inject_result::ok:          return inject_status::injected;
+                case inject_result::exited:      return inject_status::pending;
                 case inject_result::wow64:       return inject_status::wow64;
                 case inject_result::restricted:  return inject_status::restricted;
                 case inject_result::signed_only: return inject_status::signed_only;

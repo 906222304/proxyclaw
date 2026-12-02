@@ -1,5 +1,37 @@
 # Changelog
 
+## v0.19.1 (2026-12-02)
+
+### Fixed
+
+- Fixed Settings → Network row layout overflow when long status or error
+  messages (e.g., `windivert_required` on the transparent system DNS row in
+  Hook mode, pending-restart interception notices, or IPv6 probe results)
+  rendered inline inside the `shrink-0` control slot, crushing row titles and
+  pushing switches/buttons off-screen (#41):
+  - Updated `Row` (`frontend/src/components/ui/misc.tsx`) with `flex-1` left
+    column, `shrink-0` tooltip icon, and natural description wrapping.
+  - Moved `dns-status`, `interception-status`, and `ipv6-probe-result` into
+    full-width status/alert strips directly below their rows in
+    `frontend/src/components/ConfigEditor.tsx`, and hardened the `RawConfig`
+    header against long save errors.
+  - Disabled turning on WinDivert-only transparent system DNS when both running
+    and saved modes are Hook (while keeping an already-enabled toggle clickable
+    so users can turn it off immediately).
+- Surfaced live per-process DNS status and counters in the UI (#41):
+  - Engine Status → DNS now shows a green **按进程运行中** badge with live
+    `Hook 解析` / `代理转发` / `缓存命中` counts when interception is active
+    and transparent system DNS is off, instead of displaying a misleading
+    **未启用** badge in Hook mode.
+  - Settings → Network → DNS now displays unified `dns_resolver` and Hook DNS
+    badges (`Hook 解析`, `代理转发`, `缓存命中`, `直连放行`) while only showing
+    `断线回落` when WinDivert transparent system DNS is active or has fallen back.
+- Stopped Hook-mode 1 s injection sweeps from treating short-lived processes
+  that exited before `OpenProcess` (`ERROR_INVALID_PARAMETER`) or during
+  injection (`GetExitCodeProcess != STILL_ACTIVE`) as `open_failed` /
+  `inject_failed` warnings (`src/hook/hook_status.hpp`,
+  `src/hook/hook_injector.hpp`, `src/hook/hook_mode.cpp`, #41).
+
 ## v0.19.0 (2026-12-01)
 
 ### Added

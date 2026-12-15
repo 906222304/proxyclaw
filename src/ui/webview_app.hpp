@@ -230,7 +230,7 @@ private:
                                                 } else if (cmd == L"maximize") {
                                                     ShowWindow(hwnd_, IsZoomed(hwnd_) ? SW_RESTORE : SW_MAXIMIZE);
                                                 } else if (cmd == L"close") {
-                                                    SendMessage(hwnd_, WM_CLOSE, 0, 0);
+                                                    SendMessageW(hwnd_, WM_CLOSE, 0, 0);
                                                 }
                                                 return S_OK;
                                             }
@@ -395,7 +395,7 @@ private:
         nid_.uCallbackMessage = WM_TRAYICON;
         // Load the embedded ProxyClaw icon (resource ID 1 from assets/proxyclaw.rc).
         // Fall back to system default if, for some reason, resource load fails.
-        nid_.hIcon = small_icon_ ? small_icon_ : LoadIcon(nullptr, IDI_APPLICATION);
+        nid_.hIcon = small_icon_ ? small_icon_ : LoadIconW(nullptr, reinterpret_cast<LPCWSTR>(IDI_APPLICATION));
         wcscpy_s(nid_.szTip, L"ProxyClaw · 后台代理运行中");
 
         // NIM_ADD is the normal path. NIM_MODIFY catches the Win10 1903 case
@@ -651,16 +651,16 @@ private:
 
     static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
         if (msg == WM_CREATE) {
-            auto* cs  = reinterpret_cast<CREATESTRUCT*>(lparam);
+            auto* cs  = reinterpret_cast<CREATESTRUCTW*>(lparam);
             auto* app = static_cast<webview_app*>(cs->lpCreateParams);
             app->hwnd_ = hwnd;
             app->dpi_ = GetDpiForWindow(hwnd);
-            SetWindowLongPtr(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(app));
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(app));
             // Subscribe to the shell's "TaskbarCreated" broadcast so we can
             // re-register the tray icon if the shell is not yet ready when
             // we first try (autostart) or restarts later (Explorer crash).
             app->taskbar_created_msg_ = RegisterWindowMessageW(L"TaskbarCreated");
-            return DefWindowProc(hwnd, msg, wparam, lparam);
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
 
         // WM_NCCALCSIZE doesn't need an app pointer; handle before the lookup.
@@ -670,8 +670,8 @@ private:
         // Suppress background erase to prevent white flash.
         if (msg == WM_ERASEBKGND) return 1;
 
-        auto* app = reinterpret_cast<webview_app*>(GetWindowLongPtr(hwnd, GWLP_USERDATA));
-        if (!app) return DefWindowProc(hwnd, msg, wparam, lparam);
+        auto* app = reinterpret_cast<webview_app*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        if (!app) return DefWindowProcW(hwnd, msg, wparam, lparam);
 
         // TaskbarCreated is a registered broadcast (id varies per session),
         // so it has to be matched outside the switch.
@@ -691,7 +691,7 @@ private:
         switch (msg) {
             case WM_NCHITTEST: {
                 LRESULT hit = app->handle_nchittest(hwnd, lparam);
-                // Fall through to DefWindowProc so WebView2 gets drag regions.
+                // Fall through to DefWindowProcW so WebView2 gets drag regions.
                 if (hit != HTCLIENT) return hit;
                 break;
             }
@@ -725,7 +725,7 @@ private:
                 break;
             default:                    break;
         }
-        return DefWindowProc(hwnd, msg, wparam, lparam);
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
 
 public:
@@ -743,7 +743,10 @@ public:
         if (small_icon_) DestroyIcon(small_icon_);
     }
 
-    void set_title(std::wstring_view title) { title_ = title; }
+    void set_title(std::wstring_view title) {
+        title_ = title;
+        if (hwnd_) SetWindowTextW(hwnd_, title_.c_str());
+    }
     void set_on_close(std::function<void()> callback) { on_close_ = std::move(callback); }
     void set_on_move_resize(std::function<void(int, int, int, int)> callback) { on_move_resize_ = std::move(callback); }
     void set_initial_rect(int x, int y, int w, int h) { init_x_ = x; init_y_ = y; width_ = w; height_ = h; }
@@ -791,13 +794,13 @@ public:
         wc.style = CS_HREDRAW | CS_VREDRAW;
         wc.lpfnWndProc = WndProc;
         wc.hInstance = hinstance;
-        wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+        wc.hCursor = LoadCursorW(nullptr, reinterpret_cast<LPCWSTR>(IDC_ARROW));
         wc.hbrBackground = static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
         wc.lpszClassName = L"ClewWebViewClass";
         // Embedded icon (resource ID 1 from assets/proxyclaw.rc) — drives the title
         // bar icon (hIconSm) and the Alt-Tab / taskbar big icon (hIcon).
         HICON embedded = LoadIconW(hinstance, MAKEINTRESOURCEW(1));
-        wc.hIcon = embedded ? embedded : LoadIcon(nullptr, IDI_APPLICATION);
+        wc.hIcon = embedded ? embedded : LoadIconW(nullptr, reinterpret_cast<LPCWSTR>(IDI_APPLICATION));
         wc.hIconSm = wc.hIcon;
 
         if (!RegisterClassExW(&wc)) {
@@ -882,9 +885,9 @@ public:
 
     int run() {
         MSG msg = {};
-        while (GetMessage(&msg, nullptr, 0, 0)) {
+        while (GetMessageW(&msg, nullptr, 0, 0)) {
             TranslateMessage(&msg);
-            DispatchMessage(&msg);
+            DispatchMessageW(&msg);
         }
         return static_cast<int>(msg.wParam);
     }

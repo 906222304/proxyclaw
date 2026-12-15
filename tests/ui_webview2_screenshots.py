@@ -82,6 +82,46 @@ def find_app_page(browser, timeout: float = 30):
     raise RuntimeError(f"app page not found among CDP targets: {urls}")
 
 
+def find_window_title(pid: int, class_name: str = "ClewWebViewClass") -> str | None:
+    """Return the real Win32 HWND title (GetWindowTextW) for `pid`'s host window."""
+    if sys.platform != "win32":
+        return None
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    enum_cb_t = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    user32.EnumWindows.argtypes = [enum_cb_t, wintypes.LPARAM]
+    user32.EnumWindows.restype = wintypes.BOOL
+    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.GetClassNameW.restype = ctypes.c_int
+    user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+    user32.GetWindowTextLengthW.restype = ctypes.c_int
+    user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.GetWindowTextW.restype = ctypes.c_int
+
+    found: list[str] = []
+
+    def cb(hwnd, _lparam):
+        owner = wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+        if owner.value != pid:
+            return True
+        cls = ctypes.create_unicode_buffer(128)
+        if user32.GetClassNameW(hwnd, cls, len(cls)) == 0 or cls.value != class_name:
+            return True
+        length = user32.GetWindowTextLengthW(hwnd)
+        buf = ctypes.create_unicode_buffer(length + 1)
+        user32.GetWindowTextW(hwnd, buf, length + 1)
+        found.append(buf.value)
+        return False
+
+    user32.EnumWindows(enum_cb_t(cb), 0)
+    return found[0] if found else None
+
+
 TARGET_EXE = "pc-shot-target.exe"
 
 # Network view demo (v0.14 #4): renamed python.exe copies whose connections
@@ -394,6 +434,10 @@ def main() -> int:
     try:
         wait_cdp(args.port, proc)
         wait_app_target(args.port, proc)
+        if sys.platform == "win32":
+            hwnd_title = find_window_title(proc.pid)
+            if hwnd_title != "ProxyClaw":
+                problems.append(f"unexpected Win32 window title: {hwnd_title!r} (expected 'ProxyClaw')")
         with sync_playwright() as p:
             browser = p.chromium.connect_over_cdp(f"http://127.0.0.1:{args.port}")
             page = find_app_page(browser)

@@ -91,7 +91,7 @@ inline bool is_trusted_system_console_host_path(std::wstring_view full_path,
 }
 
 inline bool process_is_system_console_host(HANDLE process) noexcept {
-    if (!process || process == INVALID_HANDLE_VALUE) return false;
+    if (!process) return false;
     wchar_t path_buf[1024]{};
     DWORD path_len = static_cast<DWORD>(sizeof(path_buf) / sizeof(path_buf[0]));
     if (!QueryFullProcessImageNameW(process, 0, path_buf, &path_len) || path_len == 0) {
@@ -158,7 +158,7 @@ inline bool process_is_wow64(HANDLE process) {
 // (e.g. Desktop) are classified as `restricted` instead of failing LoadLibraryW.
 // Fails open on any metadata/token API error.
 inline bool process_can_access_dll(HANDLE process, const std::wstring& dll_path) noexcept {
-    if (!process || process == INVALID_HANDLE_VALUE || dll_path.empty()) return true;
+    if (!process || dll_path.empty()) return true;
     try {
         constexpr SECURITY_INFORMATION sec_info =
             OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;

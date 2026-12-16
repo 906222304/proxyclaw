@@ -448,11 +448,20 @@ static void dll_access_precheck() {
         }
     } guard{path};
 
+    HANDLE real_proc = OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, GetCurrentProcessId());
+    CHECK(real_proc != nullptr);
+    struct proc_closer {
+        HANDLE h{nullptr};
+        ~proc_closer() { if (h) CloseHandle(h); }
+    } proc_guard{real_proc};
+
     set_protected_dacl(path, L"D:P(A;;FA;;;WD)");
     CHECK(clew::hook::process_can_access_dll(GetCurrentProcess(), path));
+    CHECK(clew::hook::process_can_access_dll(real_proc, path));
 
     set_protected_dacl(path, L"D:P(D;;FRFX;;;WD)(A;;FA;;;WD)");
     CHECK(!clew::hook::process_can_access_dll(GetCurrentProcess(), path));
+    CHECK(!clew::hook::process_can_access_dll(real_proc, path));
 }
 #endif
 

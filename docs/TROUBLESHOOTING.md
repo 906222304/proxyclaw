@@ -45,11 +45,15 @@
 **常见现象与排查**：
 
 1. **某进程无法被 Hook（显示跳过或未注入）**：打开「设置 → 引擎状态」查看 Hook 跳过分类计数，或在「网络」页进程旁查看跳过提示：
-   - **沙盒跳过（`restricted`）**：AppContainer / 低完整性进程（部分浏览器渲染进程、UWP 沙盒）无法从外部注入用户态 DLL；
+   - **沙盒跳过（`restricted`）**：AppContainer、受限令牌（`IsTokenRestricted`）或低完整性进程（部分浏览器渲染进程、UWP 沙盒、受限 CLI 沙盒），以及目标进程令牌对 ProxyClaw DLL 路径缺少读取/执行 ACL 权限时，会被标记为 `restricted` 并跳过用户态 DLL 注入；
    - **仅签名跳过（`signed_only`）**：启用了 `ProcessSignaturePolicy`（Microsoft / Store Signed Only）或 PPL 保护的进程会拒绝加载未签名 DLL；
+   - **系统控制台宿主（`System32\conhost.exe`）**：v0.19.2 起自动跳过（`system_host`），不计入 `skip_reasons` 统计或异常提示；
    - **32 位进程（WOW64）**：v0.17 起已通过 `proxyclaw_hook32.dll` 原生支持 32 位进程与子进程链（请确认便携包目录下同时存在 `proxyclaw_hook64.dll` 与 `proxyclaw_hook32.dll`）；
-   - **注入失败（`failed` / `open_failed`）**：常见于杀软拦截 `CreateRemoteThread` 或 `LoadLibraryW`，可将 ProxyClaw 目录加入白名单。
-2. **Hook 模式下的 DNS 解析（v0.19+）**：
+   - **注入失败（`failed` / `open_failed`）**：常见于杀软拦截 `CreateRemoteThread` 或 `LoadLibraryW`，可将 ProxyClaw 目录加入白名单，并在 `proxyclaw.log` 中查看 `[HOOK] ... win32_error=...` 定位具体系统错误码。
+2. **沙盒化 CLI 子进程被标为 `restricted`（如 Codex Windows Sandbox，v0.19.2+）**：
+   - **原因**：当 ProxyClaw 放在**用户私人目录**（如桌面 `%USERPROFILE%\Desktop` 或 `下载`）时，该目录的 NTFS ACL 通常只授予当前完整用户令牌、Administrators 和 SYSTEM 读取权限，会拒绝沙盒子进程所持的受限令牌（restricted token）读取 `proxyclaw_hook64.dll` / `proxyclaw_hook32.dll`。自 v0.19.2 起，ProxyClaw 会在注入前通过 `IsTokenRestricted` 与目标进程令牌对 DLL 路径的 `AccessCheck` 读取/执行权限预检，提前将无法读取 DLL 的沙盒进程识别为 `restricted`（沙盒跳过），避免反复触发远端 `LoadLibraryW` 拒绝访问失败。
+   - **建议**：若沙盒化 CLI 子进程需要 Hook DLL 注入，请将 ProxyClaw 便携目录放在**所有本地用户可读的路径**（例如 `D:\Tools\ProxyClaw`；若同时需要开启「开机自启」，请放到同样对普通用户可读且仅管理员可写的 `C:\Program Files\ProxyClaw`）。注意：若沙盒自身基于强制受限令牌（`IsTokenRestricted`）或 AppContainer 隔离，Hook 模式仍会按安全边界将其标为 `restricted` 并保持直连；如需对强隔离沙盒内的 CLI 子进程也走代理，请切回 **WinDivert 模式**（内核层按进程/套接字拦截，无需向目标进程注入 DLL）。
+3. **Hook 模式下的 DNS 解析（v0.19+）**：
    - 被代理进程的 `getaddrinfo` / `GetAddrInfoW` / `GetAddrInfoExW` 及直发 UDP/TCP:53 均通过命名管道（`\\.\pipe\proxyclaw-hook-dns-v1`）经该进程所属代理组解析真实 IP，不修改系统网卡 DNS；
    - 内网单标签名、`.local` / `.lan` / `.home.arpa` / `.internal` / `.localdomain` 与用户自定义 `dns.bypass_suffixes` 直接走原系统解析；
    - 上游代理不可用时，被代理进程返回解析失败以防 DNS 泄漏；宿主退出或管道不可用时自动 fail-open 恢复原解析。
@@ -95,7 +99,7 @@ v0.19 起，ProxyClaw **不再修改 Windows 网卡 DNS 配置**（不再写入 
 
 ## 6. 查看日志与一键导出诊断包（v0.18+）
 
-- **实时日志**：位于 `proxyclaw.exe` 同目录的 `proxyclaw.log`；在「设置 → 日志级别」切换到 `debug` 立即生效，无需重启。
+- **实时日志**：位于 `proxyclaw.exe` 同目录的 `proxyclaw.log`；在「设置 → 日志级别」切换到 `debug` 立即生效，无需重启。自 v0.19.2 起，日志直接保留 UTF-8 中文路径与进程名（消除 `\xHH` 转义乱码），将 `<50 ms` 的 `2xx` 只读轮询接口、`<5 ms` 常规进程树解析与已传数据后的常规对端 `RST` 降级为 `debug`，并按 60 秒窗口折叠重复 `Tree-inherited` 匹配，大幅延长 20,000 行诊断包的有效回溯时长。
 - **一键导出诊断包**：在「设置 → 引擎状态」点击 **导出诊断包**（`GET /api/diagnostics/export`），自动打包 `summary.json`（运行态统计、DNS/Hook/资源上限计数、进程与连接摘要）、**已自动脱敏的 `config.sanitized.json`**（SOCKS5 密码自动替换为 `[REDACTED]`）以及最新日志，适合直接附在 Issue 中排查。
 
 **常见日志关键词**：

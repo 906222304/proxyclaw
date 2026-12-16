@@ -42,7 +42,7 @@ src/
   domain/                        - strand-bound application kernel
     strand_bound.hpp                 - concept-constrained query/command template
     tree_change_receiver.hpp         - listener interface (on_tree_changed / on_process_exit)
-    process_tree_manager.{hpp,cpp}   - owns flat_tree + rule_engine + ETW driver + process_info_cache
+    process_tree_manager.{hpp,cpp}   - owns flat_tree + rule_engine + ETW driver + process_info_cache + off-strand prefetch_live_chain
 
   services/                      - 10 application services (HTTP-facing logic)
     autostart_service / config_service / connection_service / diagnostics_service /
@@ -61,7 +61,7 @@ src/
     http_api_server.{hpp,cpp}        - cpp-httplib server + 8-worker thread pool
     middleware.{hpp,cpp}             - Host/Origin/token auth + no-store headers
     route_def.hpp                    - {method, pattern, handler} descriptor + http_method enum
-    route_registry.{hpp,cpp}         - dispatcher: 3-tier exception catch + per-request log
+    route_registry.{hpp,cpp}         - dispatcher: 3-tier exception catch (UTF-8 replace) + per-request log (fast polling GETs at DEBUG)
     response_utils.{hpp,cpp}         - json body helpers (parse_json_body / write_json)
     frontend_push_sink.hpp           - push(event, json_body) interface; the
                                        projection layer calls it from any thread,
@@ -69,7 +69,8 @@ src/
     handlers/                        - 9 thin route modules (one per resource group)
 
   core/                          - low-level infrastructure
-    log.hpp                          - quill wrapper, PC_LOG_* macros + runtime set_log_level
+    utf8_utils.hpp                   - Quill-free RFC 3629 UTF-8 validator, log printable check, CP_ACP/OEM fallback ensure_utf8 & error_code_message_utf8
+    log.hpp                          - quill wrapper, PC_LOG_* macros, make_quill_backend_options (UTF-8 pass-through) + runtime set_log_level
     scoped_exit.hpp                  - unique_handle (Win32 HANDLE RAII) + scoped_exit<F>
     string_hash.hpp                  - transparent string_hash + string_map<V> alias
     latency_histogram.hpp            - lock-free log2 latency histogram for perf baselines (v0.18)
@@ -87,10 +88,11 @@ src/
 
   hook/                          - optional user-mode hook interception host (interception.mode = "hook")
     hook_protocol.hpp                - ABI-identical x86/x64 named-pipe wire format (control + UDP + DNS resolve_host)
-    hook_pipe_server.hpp             - templated overlapped pipe server (control + dedicated DNS pipe)
-    hook_mode.{hpp,cpp}              - strand decision handler + DNS pipe handler + 1 s injection sweep
+    hook_pipe_client.hpp             - DLL-side CallNamedPipeW retry loop on ERROR_PIPE_BUSY within deadline
+    hook_pipe_server.hpp             - templated overlapped pipe server (16-instance control + 16-instance DNS pipe)
+    hook_mode.{hpp,cpp}              - off-strand PID/PSN prefetch + strand decision handler + DNS pipe + 1 s injection sweep + skip dedup
     hook_inject_tracker.hpp          - generation-tagged (pid, psn) injection tracker + skip/failure breakdown
-    hook_injector.hpp                - x64 & WOW64 x86 injector (CreateRemoteThread + LoadLibraryW) + eligibility checks
+    hook_injector.hpp                - x64 & WOW64 x86 injector (CreateRemoteThread + LoadLibraryW) + conhost/IsTokenRestricted/DLL AccessCheck guards
     hook_flow_table.hpp              - pending (family, src_port) -> destination flows
     hook_acceptor.hpp                - local IPv4/IPv6 TCP relay listeners
     hook_udp_relay.hpp               - local loopback UDP relay for hooked processes (v0.17) + UDP:53 DnsResolver routing (v0.19)
@@ -108,7 +110,7 @@ src/
     tcp_table.hpp / udp_table.hpp    - OS connection table queries
 
   rules/                         - auto-rule matching + traffic filtering
-    rule_engine_v3.hpp               - flat_tree flag-based engine, no mutex
+    rule_engine_v3.hpp               - flat_tree flag-based engine + 60 s Tree-inherited burst suppression, no mutex
     rule_conflict.hpp                - std-only: winner + shadowed rule ids for one process (v0.14 #4)
     traffic_filter.hpp               - CIDR / port destination filter (IPv4 + IPv6)
     policy_table.hpp                 - immutable dst-exclude table, published on
@@ -116,7 +118,7 @@ src/
 
   proxy/                         - TCP relay
     acceptor.hpp                     - Asio TCP acceptor, spawns relay coroutines (with explicit connection cap)
-    relay.hpp                        - C++20 coroutine bidirectional pipe + SOCKS5 handshake + TCP:53 rewrite
+    relay.hpp                        - C++20 coroutine bidirectional pipe (shared peer_closing + RST log classification) + SOCKS5 handshake + TCP:53 rewrite
     socks5_async.hpp / socks5_auth.hpp - Async SOCKS5 handshake coroutine + RFC 1929 username/password auth (v0.17)
     ipv6_egress.hpp                  - per-group IPv6 egress failure tracking (5 min IPv4 fallback)
 
@@ -289,7 +291,7 @@ new piling up). See the v0.8.9 release notes on GitHub.
 
 Settings → "Start ProxyClaw at logon" registers a Windows Task Scheduler entry that launches proxyclaw.exe at user login with the user's elevated token. The naive registry approach (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`) would prompt UAC every login, since proxyclaw.exe needs admin for WinDivert and `SetInterfaceDnsSettings`. Task Scheduler with `/RL HIGHEST` skips the prompt.
 
-- **`src/services/autostart_service.{hpp,cpp}`** — stateless static API (`query()` / `set(enabled, start_minimized)`). Implementation shells out to `schtasks.exe` (system32 absolute path, not PATH-dependent), captures stdout + stderr via anonymous pipes drained by `std::jthread`s in parallel (a single sequential drain deadlocks if schtasks writes more to stderr than the buffer holds). Command-line construction goes through a `quote_win_arg` helper that follows the `CommandLineToArgvW` rules so paths with spaces or quotes survive. State lives in the OS, not in `proxyclaw.json` — `query()` shells out fresh on every call so manual edits via `taskschd.msc` are reflected immediately in the UI.
+- **`src/services/autostart_service.{hpp,cpp}`** — stateless static API (`query()` / `set(enabled, start_minimized)`). Since v0.19.2, `query()` and `set(false, ...)` take a sub-millisecond (<1 ms) Task Scheduler COM fast path (`CLSID_TaskScheduler`, `ITaskFolder::GetTask` / `DeleteTask` using custom RAII `com_init_guard`/`com_ptr`/`scoped_bstr` helpers without `<comdef.h>`/`_bstr_t`) to inspect XML or remove `ProxyClawAutoStart` with zero subprocess overhead. Task creation (`set(true, ...)`) and unexpected COM failures fall back to `schtasks.exe` (system32 absolute path, not PATH-dependent), draining stdout + stderr via anonymous pipes on parallel `std::jthread`s, decoding OEM/ACP output to UTF-8 via `utf8_utils.hpp` (`GetOEMCP()` + `FormatMessageW`, recognizing localized Chinese "找不到"/"不存在" alongside English), and quoting arguments via `quote_win_arg`. State lives in the OS, not in `proxyclaw.json` — `query()` reads fresh from Task Scheduler on every call so manual edits via `taskschd.msc` are reflected immediately in the UI.
 - **`src/transport/handlers/autostart_handlers.cpp`** — `GET /api/autostart` returns `{enabled, start_minimized, location_trusted, location_issue, task_command, task_matches_exe, task_trusted, task_issue}`; `PUT /api/autostart` writes through to `autostart_service::set` and re-queries. No `api_context` dependency (mirrors `shell_service`).
 - **Install-location gate (v0.13.1)** — an elevated logon task is a silent elevation path for whoever can modify what it launches. `set(true, …)` therefore refuses (409, `details.code = "unsafe_install_location"`, plus `path` / `reason`) unless `core/path_trust.hpp::check_install_dir(exe_dir)` passes: the exe directory, every regular file directly in it (exe, `WinDivert.dll`, `WinDivert64.sys`, config, ...) and `frontend/` recursively must be owned by and only writable by Administrators / SYSTEM / TrustedInstaller (owner + DACL walk; inherit-only ACEs skipped, deny ACEs ignored, object ACEs with write bits count as untrusted, NULL DACL / unreadable descriptor / UNC path = untrusted), and no ancestor directory may grant anyone else `FILE_DELETE_CHILD`, `DELETE`, `WRITE_DAC`, `WRITE_OWNER` or `GENERIC_ALL` (which would allow swapping the folder; "create subfolder" on `C:\` is fine). `query()` runs the same check for the current exe and for the exe the existing task launches (parsed from `schtasks /Query /XML` `<Command>`), so a task registered by an older version from e.g. `Downloads` is reported (`task_trusted=false`, settings banner, startup log warning) rather than silently kept. It is not deleted automatically.
 - **DLL search order (v0.13.1)** — `main.cpp` calls `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)` before anything else, so a later `LoadLibrary("name.dll")` (shell, COM, WebView2 helpers) can no longer pick up a DLL planted next to the exe. ProxyClaw loads no app-local DLL by name at runtime: `WinDivert.dll` (and `WebView2Loader.dll` when not linked statically) are import-table dependencies resolved before `main()`, which this call cannot affect — the install-location gate covers those.
@@ -335,10 +337,14 @@ An alternative to the WinDivert layers, chosen at startup (`src/hook/`, `src/hoo
   - **TCP**: `ws2_32!connect`, `WSAConnect`, `ConnectEx` (detoured in place via `WSAIoctl`, covering cached pointers), `getpeername`, `closesocket`;
   - **UDP (v0.17)**: `sendto`, `WSASendTo`, `WSASend`, `recvfrom`, `WSARecvFrom` redirected through the host's local loopback `hook::udp_relay` (per-app-port SOCKS5 UDP ASSOCIATE sessions, and since v0.19 port-53 DNS datagrams routed directly through `DnsResolver`);
   - **DNS real-IP resolution (v0.19)**: `getaddrinfo`, `GetAddrInfoW`, `GetAddrInfoExW`, and `freeaddrinfo` / `FreeAddrInfoW` / `FreeAddrInfoExW` / `FreeAddrInfoEx` (in an isolated Detours transaction with pointer deduplication for MSVC `/OPT:ICF`) resolved via the dedicated named pipe `\\.\pipe\proxyclaw-hook-dns-v1` (16-thread server, ABI-identical x86/x64 `dns_request` / `dns_reply`) using the process's proxy group and shared `DnsResolver` TTL cache; bypass suffixes stay on OS resolution, upstream outages fail closed to prevent leaks, and host-offline/pipe errors fail open;
-  - **Child inheritance**: `kernelbase!CreateProcessInternalW` creates child processes suspended, queries the host (`msg_type::child`) so the child is inserted into the tree, and injects the matching x64 or x86 DLL via `DetourUpdateProcessWithDll` before resuming.
-- Per TCP connect / UDP bind the DLL makes one `CallNamedPipeW` transaction on `\\.\pipe\proxyclaw-hook-v1` (`hook_protocol.hpp`). The host (`hook::pipe_server`) takes the PID from `GetNamedPipeClientProcessId`, hops onto the strand and decides with the same tree, rules and IPv6 mode as `windivert_socket::decide`. For `proxy` it publishes `(family, source port) → destination, group` in `hook::flow_table` before replying; the DLL then connects to `hook::acceptor` (127.0.0.1 / [::1]), which takes the flow and runs `relay_through_proxy`. No answer within 2 s, no pipe, any error: the original call runs unchanged.
-- Getting the DLL in: a 1 s strand sweep hands the live proxied `(pid, psn)` set to an injector thread (`CreateRemoteThread` + `LoadLibraryW`, selecting `proxyclaw_hook32.dll` for WOW64 targets via `IsWow64Process2`).
-- Skipped & reported in `/api/stats` (`interception.hook.skip_reasons`, v0.17): AppContainer / below-medium integrity (`restricted`), Microsoft/Store-signed-only mitigation (`signed_only`), `OpenProcess` failure (`open_failed`), and injection failure (`failed`).
+  - **Child inheritance**: `kernelbase!CreateProcessInternalW` creates child processes suspended, skips restricted/signed-only targets and trusted `System32\conhost.exe` / `SysWOW64\conhost.exe` hosts (`process_is_system_console_host`) early, queries the host (`msg_type::child`) so the child is inserted into the tree, and injects the matching x64 or x86 DLL via `DetourUpdateProcessWithDll` (or `DetourProcessViaHelperW` cross-arch) before resuming.
+- Per TCP connect / UDP bind / DNS request the DLL calls `call_pipe_with_retry` (`hook_pipe_client.hpp`) over `\\.\pipe\proxyclaw-hook-v1` (16 overlapped control instances, `kControlPipeThreads = 16`, `1000 ms` deadline) or `\\.\pipe\proxyclaw-hook-dns-v1` (`6000 ms` deadline), retrying `ERROR_PIPE_BUSY` via `WaitNamedPipeW` within the deadline and breaking immediately on non-busy errors. The host (`hook::pipe_server`) takes the PID from `GetNamedPipeClientProcessId`, prefetches live PSNs and unknown ancestor chains (`process_tree_manager::prefetch_live_chain`) on the pipe thread so `resolve_pid_now` performs zero blocking `OpenProcess` calls on `strand_`, and decides with the same tree, rules and IPv6 mode as `windivert_socket::decide`. For `proxy` it publishes `(family, source port) → destination, group` in `hook::flow_table` before replying; the DLL then connects to `hook::acceptor` (127.0.0.1 / [::1]), which takes the flow and runs `relay_through_proxy`. On timeout, missing pipe, or error, the original call runs unchanged.
+- Getting the DLL in: a 1 s strand sweep hands the live proxied `(pid, psn)` set (and cached process names) to an injector thread (`CreateRemoteThread` + `LoadLibraryW`, selecting `proxyclaw_hook32.dll` for WOW64 targets via `IsWow64Process2`).
+- Skipped & reported in `/api/stats` (`interception.hook.skip_reasons`, v0.17, exact 5 keys):
+  - Trusted system console hosts (`System32\conhost.exe` / `SysWOW64\conhost.exe`, v0.19.2) are tracked as internal `system_host` and skipped quietly at `DEBUG` without counting in `skip_reasons` or UI warning badges;
+  - AppContainer, below-medium integrity, `IsTokenRestricted` sandboxes, and targets whose duplicated token fails `AccessCheck` (`FILE_READ_DATA | FILE_EXECUTE`) against the DLL path (`process_can_access_dll`, catching restricted CLI sandboxes like Codex Windows Sandbox when ProxyClaw resides in a user-private folder such as Desktop) are marked `restricted` upfront;
+  - Microsoft/Store-signed-only mitigation (`signed_only`), `OpenProcess` failure (`open_failed`), and injection failure (`failed`).
+  - `[HOOK]` logs enrich outcomes with process names and `win32_error` on failures, while deduplicating repeated `wow64`/`restricted`/`signed_only` skip logs per `(proc_name, result)` (first `INFO`, subsequent `DEBUG`, capped at 256 entries).
 - Decision records are written as for the driver path, so the network view keeps its reasons.
 
 ### TCP SYN parking (v0.10)
@@ -453,7 +459,7 @@ group, `rule_engine_v3::config_version()` and a wall-clock timestamp.
 ### C++20 coroutine relay
 
 - `acceptor.hpp`: Asio TCP acceptor spawns `relay_session` coroutine per connection
-- `relay.hpp`: bidirectional async pipe using `asio::co_spawn` + `async_read_some` / `async_write`
+- `relay.hpp`: bidirectional async `pipe()` using `asio::co_spawn` + `async_read_some` / `async_write`; both halves share a `peer_closing` flag to suppress cascading teardown warnings (set only on non-EOF transport close, not half-close `shutdown_send`), and `classify_relay_pipe_error` demotes routine post-transfer peer resets (`transferred > 0`) from `WARN` to `DEBUG` while formatting OS error text via `error_code_message_utf8`
 - `socks5_async.hpp`: SOCKS5 handshake as a coroutine (no blocking threads)
 
 ### Rule priority
@@ -562,6 +568,12 @@ v0.19 replaces the legacy `SetInterfaceDnsSettings` (`127.0.0.2`) adapter-mutati
 
 - Every in-flight table and session pool enforces explicit upper bounds (`tcp_limiter_`, `UdpQueueLimits`, `ipv6_flow_table`, `hook_flow_table`, `DnsResolver` pending/TCP caps) and reports live usage, peaks, and overflow counters under `/api/stats.limits` and `/api/stats.dns_resolver`.
 - `process_info_cache` (`src/process/process_info_cache.hpp`) caches static process metadata (image path, command line, Store Package Family Name) keyed by `(pid, psn)` with bounded LRU eviction and live PSN verification on lookup, avoiding repeated `OpenProcess` / PEB reads across rule matching, icon lookup, and `/api/processes/:pid/detail`.
+
+### Logging, UTF-8 hygiene & signal-to-noise governance (v0.19.2)
+
+- **UTF-8 pass-through & Windows codepage normalization (`core/utf8_utils.hpp`, `core/log.hpp`)**: `utf8_utils.hpp` (kept Quill-free so test fakes compile cleanly) implements pure RFC 3629 `is_valid_utf8`, `is_log_printable_byte`, `ensure_utf8` (CP_ACP / `GetOEMCP()` fallback with U+FFFD sanitization), and `error_code_message_utf8`. `make_quill_backend_options()` configures `quill::BackendOptions::check_printable_char = &is_log_printable_byte` so valid UTF-8 multi-byte bytes (Chinese install paths and process names) write directly to `proxyclaw.log` without `\xHH` escapes while control bytes (`< 0x20` except `\n`/`\t`, and `0x7F`) stay escaped.
+- **API request logging & safe error serialization (`transport/route_registry.cpp`, `icon_handlers.cpp`)**: `/api/icon` explicitly sets `res.status = 200`, and `dispatch()` normalizes unset statuses to `200`. Fast (`< 50 ms`) `2xx` read-only polling `GET` routes (`/api/logs`, `/api/stats`, `/api/icon`, `/api/connections`, `/api/tcp`, `/api/udp`, `/api/processes`) log at `DEBUG`, while all mutations (`POST`/`PUT`/`DELETE`), slow requests (`>= 50 ms`), non-`2xx` responses, and non-polling `GET`s remain at `INFO`/`WARN`. `api_exception` payloads pass `ensure_utf8` and serialize with `nlohmann::json::error_handler_t::replace`.
+- **Tree/rule noise reduction (`domain/process_tree_manager.cpp`, `rules/rule_engine_v3.hpp`)**: `[TreeMgr] Auto-matched` is demoted to `DEBUG` (eliminating 100% duplication with `[RULE]`), `Sync-resolved` emits `INFO` only when resolution takes `>= 5 ms` (`DEBUG` otherwise), and `Tree-inherited` matches fold per `(rule_id, lowercase_exe)` across a 60 s window (capped at 256 keys, reset on `set_auto_rules()`, printing `(+N similar in last 60s)` on the next window) so the 20,000-line / 2 MiB diagnostics ZIP (`GET /api/diagnostics/export`) spans far longer real-world intervals.
 
 ## API Endpoints
 
@@ -752,7 +764,7 @@ Push events (delivered via `WM_PUSH_TO_FRONTEND` → `PostWebMessageAsJson`,
 - **Build Release**: `cmake --build build --config Release`
 - **Build Debug**: `cmake --build build --config Debug`
 - **32-bit Hook DLL (WOW64)**: `cmake -S . -B build-hook32 -G "Visual Studio 18 2026" -A Win32 -DPROXYCLAW_HOOK32_ONLY=ON -DPROXYCLAW_DETOURS_DIR=... && cmake --build build-hook32 --config Release`
-- **Unit tests**: `ctest --test-dir build -C Release --output-on-failure` (28+ native CTest targets covering auth, DNS wire/policy/cache/manager, config, logging, diagnostics, projection, rules, concurrency, TCP/UDP redirect, IPv6, hook protocol/pipes, resource caps, latency histogram, process info cache, and runtime state — see `CMakeLists.txt`)
+- **Unit tests**: `ctest --test-dir build -C Release --output-on-failure` (28+ native CTest targets covering auth, DNS wire/policy/cache/manager, config, logging/UTF-8 decoding, diagnostics, projection, rules & burst suppression, concurrency, TCP/UDP redirect & duplex relay error classification, IPv6, hook protocol/pipes/busy-retry/ACL preflight, resource caps, latency histogram, process info cache & off-strand chain prefetch, and runtime state — see `CMakeLists.txt`; system libs include `ole32`, `oleaut32`, `taskschd`, and `advapi32`)
 - **Run** (admin required): `.\build\Release\proxyclaw.exe`
 - **Frontend dev**: `cd frontend && npm run dev`, then start proxyclaw.exe with `PROXYCLAW_DEV_URL=http://localhost:5173` and `--dev-hooks` (release builds ignore the variable otherwise; the window enters through `/api/session`, proxied by Vite)
 - **Frontend lint, typecheck, tests & build**: `cd frontend && npm run lint && npm run typecheck && npm test && npm run build` — works standalone without writing into `frontend/src/`; CMake generates `build/generated/frontend/version.ts` out-of-tree and Vite aliases `@/version` there when present (falling back to tracked `src/version.fallback.ts`).

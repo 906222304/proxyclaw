@@ -7,14 +7,18 @@
 // 100 connections = 100 coroutines on io_context worker threads.
 // Previous: 100 connections = 200 threads.
 
+#ifndef ASIO_STANDALONE
 #define ASIO_STANDALONE
+#endif
 #include <asio.hpp>
 #include <asio/experimental/awaitable_operators.hpp>
 #include <asio/use_awaitable.hpp>
 
 #include <array>
+#include <cstdint>
 #include <format>
 #include "core/log.hpp"
+#include "core/utf8_utils.hpp"
 
 #include "config/proxy_host.hpp"
 #include "core/dns_resolver.hpp"
@@ -55,8 +59,28 @@ struct RelayPipeResult {
     asio::error_code end;
 };
 
+enum class RelayPipeLogLevel : uint8_t { none, debug, warn };
+
+[[nodiscard]] inline RelayPipeLogLevel classify_relay_pipe_error(
+    const asio::error_code& ec, uint64_t transferred, bool peer_closing) noexcept
+{
+    if (!ec || ec == asio::error::eof || peer_closing ||
+        ec == asio::error::operation_aborted) {
+        return RelayPipeLogLevel::none;
+    }
+    if (transferred > 0 &&
+        (ec == asio::error::connection_reset ||
+         ec == asio::error::connection_aborted ||
+         ec.value() == 64 ||
+         ec.value() == 1236)) {
+        return RelayPipeLogLevel::debug;
+    }
+    return RelayPipeLogLevel::warn;
+}
+
 inline asio::awaitable<RelayPipeResult>
-pipe(tcp::socket& from, tcp::socket& to, uint16_t port, const char* direction)
+pipe(tcp::socket& from, tcp::socket& to, uint16_t port, const char* direction,
+     bool& peer_closing)
 {
     std::array<char, 32 * 1024> buf{};
     uint64_t transferred = 0;
@@ -73,19 +97,33 @@ pipe(tcp::socket& from, tcp::socket& to, uint16_t port, const char* direction)
         if (e.code() == asio::error::eof) {
             to.shutdown(tcp::socket::shutdown_send, ec);
         } else {
-            if (e.code() != asio::error::operation_aborted)
+            const auto level = classify_relay_pipe_error(e.code(), transferred, peer_closing);
+            peer_closing = true;
+            if (level == RelayPipeLogLevel::warn) {
                 PC_LOG_WARN("[RELAY] Transport lost port={} direction={} after {} bytes: {}",
-                            port, direction, transferred, e.what());
+                            port, direction, transferred, error_code_message_utf8(e.code()));
+            } else if (level == RelayPipeLogLevel::debug) {
+                PC_LOG_DEBUG("[RELAY] Peer reset port={} direction={} after {} bytes: {}",
+                             port, direction, transferred, error_code_message_utf8(e.code()));
+            }
             from.close(ec);
             to.close(ec);
         }
         co_return RelayPipeResult{transferred, e.code()};
     } catch (...) {
         std::error_code ec;
+        peer_closing = true;
         from.close(ec);
         to.close(ec);
         throw;
     }
+}
+
+inline asio::awaitable<RelayPipeResult>
+pipe(tcp::socket& from, tcp::socket& to, uint16_t port, const char* direction)
+{
+    bool peer_closing = false;
+    co_return co_await pipe(from, to, port, direction, peer_closing);
 }
 
 // Connect to the group's SOCKS5 server, CONNECT to `dest`, relay both ways.
@@ -110,7 +148,7 @@ relay_through_proxy(tcp::socket& client_sock, const ProxyGroupConfig& cfg, socks
             co_await dns_resolver->serve_tcp_dns(client_sock, group_id, dest);
         } catch (const std::exception& e) {
             PC_LOG_WARN("[RELAY] TCP DNS error port={} ({}:53): {}",
-                        src_port, dest_to_string(dest), e.what());
+                        src_port, dest_to_string(dest), ensure_utf8(e.what()));
         }
         release();
         PC_LOG_DEBUG("[RELAY] Closed DNS port={} ({}:53)", src_port, dest_to_string(dest));
@@ -184,16 +222,18 @@ relay_through_proxy(tcp::socket& client_sock, const ProxyGroupConfig& cfg, socks
         PC_LOG_INFO("[RELAY] OK port={} -> {}:{} (proxy connect={}ms, socks5={}ms)",
                      src_port, dest_ip_str, dest_port, connect_ms, handshake_ms);
 
-        auto [up, down] = co_await (pipe(client_sock, proxy_sock, src_port, "up") &&
-                                   pipe(proxy_sock, client_sock, src_port, "down"));
+        bool peer_closing = false;
+        auto [up, down] = co_await (pipe(client_sock, proxy_sock, src_port, "up", peer_closing) &&
+                                   pipe(proxy_sock, client_sock, src_port, "down", peer_closing));
         auto lifetime = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - t0).count();
         PC_LOG_INFO("[RELAY] End port={} lifetime={}ms up={} down={} up_end={} down_end={}",
-                    src_port, lifetime, up.bytes, down.bytes, up.end.message(), down.end.message());
+                    src_port, lifetime, up.bytes, down.bytes,
+                    error_code_message_utf8(up.end), error_code_message_utf8(down.end));
 
     } catch (const std::exception& e) {
         PC_LOG_WARN("[RELAY] FAIL port={} -> {}:{} error: {}",
-                     src_port, dest_ip_str, dest_port, e.what());
+                     src_port, dest_ip_str, dest_port, ensure_utf8(e.what()));
     }
 
     // Retire the relay entry while preserving queued FIN/ACK translation.

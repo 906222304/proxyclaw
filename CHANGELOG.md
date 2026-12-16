@@ -1,5 +1,69 @@
 # Changelog
 
+## v0.19.2 (2026-12-16)
+
+### Added
+
+- Sub-millisecond Task Scheduler COM fast path (`ITaskService` / `ITaskFolder`)
+  in `autostart_service` (`src/services/autostart_service.cpp`, #43) to query
+  and delete `ProxyClawAutoStart` without spawning `schtasks.exe`, while
+  retaining UTF-8-decoded `schtasks.exe` fallback for task creation and error
+  paths.
+- Hook-mode restricted-sandbox and console-host preflight
+  (`src/hook/hook_injector.hpp`, `src/hook/hook_status.hpp`,
+  `src/hook/hook_mode.cpp`, `src/hook_dll/hook_dll.cpp`, #43):
+  - Automatically skip trusted system console hosts
+    (`System32\conhost.exe` / `SysWOW64\conhost.exe`) as internal
+    `system_host` without incrementing `skip_reasons` or displaying warning
+    badges.
+  - Added `IsTokenRestricted` detection and `#ifdef _WIN64` target-token
+    `AccessCheck` preflight (`process_can_access_dll`) on Hook DLL paths so
+    restricted-token sandboxes (e.g., Codex Windows Sandbox when ProxyClaw sits
+    in a user-private directory) are classified cleanly as `restricted` ahead of
+    `CreateRemoteThread`.
+  - Added process names and `win32_error` codes to `[HOOK]` logs, enriched
+    UI `restricted` tooltips (`ProcessContextHeader.tsx`, `connections.ts`),
+    and added unit coverage in `tests/test_hook_flow_table.cpp`.
+- Hook control pipe concurrency & off-strand PID prefetch (#43):
+  - Scaled `\\.\pipe\proxyclaw-hook-v1` from 4 to 16 instances
+    (`kControlPipeThreads = 16`) and added bounded `ERROR_PIPE_BUSY`
+    `WaitNamedPipeW` retry loops (`src/hook/hook_pipe_client.hpp`) for both
+    control and DNS pipes, verified by a 24-thread burst test in
+    `tests/test_hook_pipe_server.cpp`.
+  - Added `process_tree_manager::prefetch_live_chain()` (`src/domain/process_tree_manager.{hpp,cpp}`)
+    so Hook pipe threads prefetch live PID chains / PSNs off the global
+    `strand_` before calling `resolve_pid_now(pid, &prefetched)`.
+
+### Changed
+
+- Log signal-to-noise governance (#43):
+  - Demoted fast (`<50 ms`) `2xx` read-only polling `GET` routes (`/api/logs`,
+    `/api/stats`, `/api/icon`, `/api/connections`, `/api/tcp`, `/api/udp`,
+    `/api/processes`), duplicate `[TreeMgr] Auto-matched` lines, sub-5 ms
+    `Sync-resolved` lines, repeated per-exe Hook skip notices, and
+    post-transfer TCP peer resets (`transferred > 0`) to `DEBUG`.
+  - Added 60 s `(rule_id, exe)` burst aggregation for `[RULE] Tree-inherited`
+    matches (`src/rules/rule_engine_v3.hpp`) so 20,000-line diagnostic ZIP
+    exports retain multi-day history.
+
+### Fixed
+
+- Fixed Alt+Tab / taskbar preview window title showing `P` instead of
+  `ProxyClaw` by pairing `RegisterClassExW` / `CreateWindowExW` with Unicode
+  `DefWindowProcW` and wide Win32 message APIs (#42).
+- Fixed `proxyclaw.log` hex-escaping UTF-8 Chinese characters and symbols
+  (`\xHH`) via `quill::BackendOptions::check_printable_char`
+  (`src/core/utf8_utils.hpp`, `src/core/log.hpp`, `src/main.cpp`), alongside
+  UTF-8 normalization of localized `std::error_code` / `schtasks.exe` CP936 GBK
+  output (`FormatMessageW` + `GetOEMCP()`) and
+  `nlohmann::json::error_handler_t::replace` fallback in `route_registry` (#43).
+- Fixed `GET /api/icon` logging HTTP status `-1` on 200 PNG hits
+  (`src/transport/handlers/icon_handlers.cpp`) and removed duplicate
+  `"schtasks /Query failed:"` log prefixes (#43).
+- Fixed collateral secondary `[W] [RELAY] Transport lost` warnings
+  (`ERROR_CONNECTION_ABORTED` / `WSAEBADF`) via a shared `peer_closing` flag
+  between duplex `pipe()` halves (`src/proxy/relay.hpp`, #43).
+
 ## v0.19.1 (2026-12-02)
 
 ### Fixed

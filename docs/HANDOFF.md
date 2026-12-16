@@ -5,7 +5,7 @@
 ## 项目概况
 
 - ProxyClaw：Windows 进程级 SOCKS5 代理。后端 C++23，前端 React 19 + WebView2。
-- 默认分支 `main`，最新发布 **v0.19.1**（2026-12-02）；当前正在推进 **v0.19.2**（基于 85 小时真机日志的四阶段质量、可观测性与 Hook 并发加固）。
+- 默认分支 `main`，最新发布 **v0.19.2**（2026-12-16）。
 - 近期已发布版本：
   - **v0.15.0**（2026-11-22）：可选 Hook 注入拦截模式（#16）、DNS 仅 TCP 启动（#10）与后台异步启用（#11）、全路径图标缓存与退避（#12）、进程树 `psn`（#13）。
   - **v0.15.1**（2026-11-23）：修复连接列表重复行 key 重影，移除规则编辑器禁用开关（#17）。
@@ -16,12 +16,13 @@
   - **v0.18.1**（2026-11-27）：修复中文/非 ASCII 安装路径下前端静态文件挂载 404 问题，统一宽字符路径解析、`cpp-httplib` UTF-8 挂载、宽字符 CLI 参数解析与 manifest UTF-8 代码页（#35）。
   - **v0.19.0**（2026-12-01）：不改网卡的新一代 DNS 体系（公共 TTL 缓存 SOCKS5 解析引擎与 WinDivert/Hook 双模式按进程 UDP/TCP:53 重写 #36、Hook 模式按进程真实 IP `getaddrinfo`/`GetAddrInfoW`/`GetAddrInfoExW` 解析 #37、WinDivert 免改网卡透明 `Dnscache` 系统 DNS 防污染与直连后缀/断线自动回落及 UI/诊断集成 #38）、工程维护收尾（构建目录生成 `version.ts`、`pyproject.toml`、`vcpkg.json` manifest #39）与 WebView2 截图稳定性及 v0.17–v0.19 文档同步（#40），v0.19 路线图全部收口。
   - **v0.19.1**（2026-12-02）：修复设置页长状态提示挤压标题与推出开关、Hook 模式下关闭态禁用透明系统 DNS 开关、引擎状态与网络页补齐按进程 DNS 实时状态/计数展示，以及清理 Hook 巡检短命退出进程的 `open_failed` 误报（#41）。
+  - **v0.19.2**（2026-12-16）：修复 Unicode `DefWindowProcW` 窗口标题截断（#42），并基于 85 小时真机日志完成四阶段质量、可观测性与 Hook 并发加固：Quill UTF-8 日志透传、Task Scheduler COM 自启快速路径与中文编码规范化、`/api/icon` 200 状态码与异常安全序列化、轮询/进程树/中继日志降噪（含 `Tree-inherited` 60 秒突发折叠）、跳过 `System32\conhost.exe`、`IsTokenRestricted` + DLL `AccessCheck` 沙盒预检、控制管道 16 实例扩容 + `ERROR_PIPE_BUSY` 循环重试、线程外进程链预取以及 TCP 双工 `peer_closing` 收尾降噪（#43）。
 - 贡献者只能是 906222304，提交邮箱 `58179067+906222304@users.noreply.github.com`。
 - 流程：功能在分支上做 → 开 draft PR → CI 全绿 → **用户明确同意后**才合并、打 tag、发布。
 
 ## 进行中的 PR
 
-当前无阻塞中的功能 Draft PR（正在推进 v0.19.2 质量、可观测性与 Hook 并发加固）。
+当前无阻塞中的功能 Draft PR。
 
 已关闭放弃：
 - PR #14（`feat/tree-a11y`，进程树键盘 / ARIA 收益不大，已从路线图移除）。
@@ -81,7 +82,7 @@
 ## 其他未决事项
 
 - **0xD1 蓝屏**：用户机器上 `NETIO.SYS` 出现 0xD1，栈上有 ESET 的 `epfwwfp.sys`，没有 WinDivert 帧。初步判断是 ESET 与 WinDivert 的 WFP 冲突，Hook 模式不加载驱动，作为官方无驱动替代路线已在 v0.17–v0.19 补齐 TCP/UDP/32 位/按进程 DNS，并在 v0.19.2 加固高并发管道与沙盒预检。
-- **ROADMAP 下一阶段**：正在推进 **v0.19.2**（基于 85 小时真机日志的四阶段质量、可观测性与 Hook 并发加固，见 `docs/ROADMAP.md`）。
+- **ROADMAP 下一阶段**：v0.19.2 已全部收口，先通过真机日常使用与一键诊断包收集反馈，再规划下一阶段重点（见 `docs/ROADMAP.md`）。
 
 ## 硬性规则
 

@@ -43,6 +43,8 @@ def main():
     parser.add_argument('--build-dir', type=Path, required=True)
     parser.add_argument('--frontend-dist', type=Path, required=True)
     parser.add_argument('--output-dir', type=Path, required=True)
+    parser.add_argument('--deps-dir', type=Path, default=ROOT / 'build/release-deps',
+                        help='Directory populated by scripts/prepare_release_deps.py')
     parser.add_argument('--config', type=Path)
     parser.add_argument('--version', default='local')
     args = parser.parse_args()
@@ -52,6 +54,11 @@ def main():
     for name in required:
         if not (args.build_dir / name).is_file():
             parser.error(f'Missing runtime file: {args.build_dir / name}')
+    windivert_license = args.deps_dir / 'WinDivert-2.2.2-A/LICENSE'
+    webview2_license = args.deps_dir / 'webview2/LICENSE.txt'
+    for path in (windivert_license, webview2_license):
+        if not path.is_file():
+            parser.error(f'Missing license file: {path} (run python scripts/prepare_release_deps.py)')
     if args.output_dir.exists():
         parser.error('Output directory already exists; choose a fresh directory')
     args.output_dir.mkdir(parents=True)
@@ -60,15 +67,14 @@ def main():
     for dll in args.build_dir.glob('*.dll'):
         shutil.copy2(dll, args.output_dir / dll.name)
     shutil.copytree(args.frontend_dist, args.output_dir / 'frontend/dist')
-    shutil.copytree(ROOT / 'assets', args.output_dir / 'assets')
     for name in ['LICENSE', 'THIRD_PARTY_NOTICES.md']:
         shutil.copy2(ROOT / name, args.output_dir / name)
     for name in ['README.md', 'README.en.md']:
         shutil.copy2(ROOT / name, args.output_dir / name)
     licenses = args.output_dir / 'licenses'
     licenses.mkdir()
-    shutil.copy2(ROOT / 'WinDivert-2.2.2-A/LICENSE', licenses / 'WinDivert-LICENSE.txt')
-    shutil.copy2(ROOT / 'src/ui/third_party/WebView2/LICENSE.txt', licenses / 'WebView2-LICENSE.txt')
+    shutil.copy2(windivert_license, licenses / 'WinDivert-LICENSE.txt')
+    shutil.copy2(webview2_license, licenses / 'WebView2-LICENSE.txt')
     if args.config:
         json.loads(args.config.read_text(encoding='utf-8-sig'))
         shutil.copy2(args.config, args.output_dir / 'proxyclaw.json')

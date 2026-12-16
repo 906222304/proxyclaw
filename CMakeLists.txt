@@ -44,10 +44,8 @@ file(WRITE "${CMAKE_BINARY_DIR}/generated/frontend/version.ts"
 "export const PROXYCLAW_VERSION = '${PROXYCLAW_VERSION}'\n"
 )
 
-# Windows-specific settings
-if(WIN32)
-    add_definitions(-DWIN32_LEAN_AND_MEAN -DNOMINMAX -D_WIN32_WINNT=0x0A00)
-endif()
+# Target-scoped Win32 compile definitions (no global add_definitions).
+set(PROXYCLAW_WIN32_DEFS $<$<BOOL:${WIN32}>:WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00>)
 
 # MSVC-specific settings
 if(MSVC)
@@ -58,10 +56,33 @@ if(MSVC)
     set(PROXYCLAW_MSVC_WARNINGS /W4 /external:anglebrackets /external:W0)
 endif()
 
+# Microsoft Detours static library helper (shared by Win32 hook32 and x64 hook64).
+set(PROXYCLAW_DETOURS_DIR "" CACHE PATH "Microsoft Detours source tree (contains src/detours.h)")
+function(proxyclaw_add_detours detours_dir)
+    set(detours_src "${detours_dir}/src")
+    add_library(detours STATIC
+        "${detours_src}/detours.cpp"
+        "${detours_src}/modules.cpp"
+        "${detours_src}/disasm.cpp"
+        "${detours_src}/image.cpp"
+        "${detours_src}/creatwth.cpp"
+        "${detours_src}/disolx86.cpp"
+        "${detours_src}/disolx64.cpp"
+        "${detours_src}/disolia64.cpp"
+        "${detours_src}/disolarm.cpp"
+        "${detours_src}/disolarm64.cpp"
+    )
+    target_include_directories(detours SYSTEM PUBLIC "${detours_src}")
+    target_compile_definitions(detours PRIVATE ${PROXYCLAW_WIN32_DEFS} DETOUR_DEBUG=0)
+    # Upstream builds at /W4 /WX; it is third-party code here.
+    if(MSVC)
+        target_compile_options(detours PRIVATE /W3 /wd4091 /MP)
+    endif()
+endfunction()
+
 # Option to build only the 32-bit (x86) Hook DLL + e2e probe (-A Win32).
 # Keeps the x86 build completely independent of x64 vcpkg packages.
 option(PROXYCLAW_HOOK32_ONLY "Build only x86 proxyclaw_hook32.dll and hook32_probe.exe" OFF)
-set(PROXYCLAW_DETOURS_DIR "" CACHE PATH "Microsoft Detours source tree (contains src/detours.h)")
 if(PROXYCLAW_HOOK32_ONLY)
     if(NOT (WIN32 AND MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 4))
         message(FATAL_ERROR "PROXYCLAW_HOOK32_ONLY requires a 32-bit (Win32) MSVC build")
@@ -69,22 +90,16 @@ if(PROXYCLAW_HOOK32_ONLY)
     if(NOT EXISTS "${PROXYCLAW_DETOURS_DIR}/src/detours.h")
         message(FATAL_ERROR "PROXYCLAW_DETOURS_DIR must point to a Microsoft Detours source tree")
     endif()
-    set(DETOURS_SRC "${PROXYCLAW_DETOURS_DIR}/src")
-    add_library(detours STATIC
-        ${DETOURS_SRC}/detours.cpp ${DETOURS_SRC}/modules.cpp ${DETOURS_SRC}/disasm.cpp
-        ${DETOURS_SRC}/image.cpp ${DETOURS_SRC}/creatwth.cpp ${DETOURS_SRC}/disolx86.cpp
-        ${DETOURS_SRC}/disolx64.cpp ${DETOURS_SRC}/disolia64.cpp ${DETOURS_SRC}/disolarm.cpp
-        ${DETOURS_SRC}/disolarm64.cpp)
-    target_include_directories(detours SYSTEM PUBLIC ${DETOURS_SRC})
-    target_compile_definitions(detours PRIVATE DETOUR_DEBUG=0)
-    target_compile_options(detours PRIVATE /W3 /wd4091)
+    proxyclaw_add_detours("${PROXYCLAW_DETOURS_DIR}")
 
     add_library(proxyclaw_hook32 SHARED src/hook_dll/hook_dll.cpp src/hook_dll/hook_dll32.def)
-    target_include_directories(proxyclaw_hook32 PRIVATE ${CMAKE_SOURCE_DIR}/src)
+    target_include_directories(proxyclaw_hook32 PRIVATE "${CMAKE_SOURCE_DIR}/src")
+    target_compile_definitions(proxyclaw_hook32 PRIVATE ${PROXYCLAW_WIN32_DEFS})
     target_link_libraries(proxyclaw_hook32 PRIVATE detours ws2_32 advapi32)
     target_compile_options(proxyclaw_hook32 PRIVATE ${PROXYCLAW_MSVC_WARNINGS} /EHsc)
 
     add_executable(hook32_probe tests/hook32_probe.cpp)
+    target_compile_definitions(hook32_probe PRIVATE ${PROXYCLAW_WIN32_DEFS})
     target_link_libraries(hook32_probe PRIVATE ws2_32)
     target_compile_options(hook32_probe PRIVATE ${PROXYCLAW_MSVC_WARNINGS} /EHsc)
     message(STATUS "32-bit Hook-mode DLL enabled (Detours at ${PROXYCLAW_DETOURS_DIR})")
@@ -93,8 +108,17 @@ endif()
 
 # Option to enable WebView2 GUI support
 option(PROXYCLAW_ENABLE_WEBVIEW2 "Enable WebView2 GUI support" OFF)
-set(PROXYCLAW_WINDIVERT_DIR "${CMAKE_SOURCE_DIR}/WinDivert-2.2.2-A/x64" CACHE PATH
+option(PROXYCLAW_ENABLE_PCH "Enable precompiled headers for main executable" ON)
+
+set(PROXYCLAW_WINDIVERT_DIR "${CMAKE_SOURCE_DIR}/build/release-deps/WinDivert-2.2.2-A/x64" CACHE PATH
     "WinDivert runtime and import library directory")
+get_filename_component(PROXYCLAW_WINDIVERT_INCLUDE "${PROXYCLAW_WINDIVERT_DIR}/../include" ABSOLUTE)
+if(NOT EXISTS "${PROXYCLAW_WINDIVERT_INCLUDE}/windivert.h")
+    message(WARNING "WinDivert headers not found at ${PROXYCLAW_WINDIVERT_INCLUDE}")
+endif()
+add_library(proxyclaw_windivert INTERFACE)
+target_include_directories(proxyclaw_windivert SYSTEM INTERFACE "${PROXYCLAW_WINDIVERT_INCLUDE}")
+target_link_libraries(proxyclaw_windivert INTERFACE "${PROXYCLAW_WINDIVERT_DIR}/WinDivert.lib")
 
 # 100ms refresh-coalesce window in process_projection for batched events.
 # Default ON since SYN parking: the SOCKET handler resolves unknown PIDs
@@ -115,20 +139,6 @@ find_package(asio CONFIG REQUIRED)
 # ============================================================
 # ProxyClaw main executable
 # ============================================================
-
-# Include directories
-include_directories(
-    ${CMAKE_SOURCE_DIR}/src
-    ${CMAKE_BINARY_DIR}/generated
-)
-include_directories(SYSTEM
-    ${CMAKE_SOURCE_DIR}/WinDivert-2.2.2-A/include
-)
-
-# Link directories
-link_directories(
-    ${PROXYCLAW_WINDIVERT_DIR}
-)
 
 # Source files (four-layer architecture; see docs/ARCHITECTURE.md).
 set(PROXYCLAW_SOURCES
@@ -181,6 +191,11 @@ if(PROXYCLAW_ENABLE_WEBVIEW2)
 else()
     add_executable(proxyclaw ${PROXYCLAW_SOURCES})
 endif()
+target_include_directories(proxyclaw PRIVATE
+    "${CMAKE_SOURCE_DIR}/src"
+    "${CMAKE_BINARY_DIR}/generated"
+)
+target_compile_definitions(proxyclaw PRIVATE ${PROXYCLAW_WIN32_DEFS})
 
 if(PROXYCLAW_PROJECTION_COALESCE)
     target_compile_definitions(proxyclaw PRIVATE PROXYCLAW_PROJECTION_COALESCE)
@@ -214,7 +229,7 @@ set(PROXYCLAW_LIBRARIES
     oleaut32
     taskschd
     advapi32
-    WinDivert
+    proxyclaw_windivert
     quill::quill
     nlohmann_json::nlohmann_json
     httplib::httplib
@@ -222,12 +237,12 @@ set(PROXYCLAW_LIBRARIES
 )
 
 # WebView2 configuration
+set(PROXYCLAW_HAS_WEBVIEW2_SDK FALSE)
 if(PROXYCLAW_ENABLE_WEBVIEW2)
-    set(WEBVIEW2_PATH "${CMAKE_SOURCE_DIR}/src/ui/third_party/WebView2" CACHE PATH "Path to WebView2 SDK")
+    set(WEBVIEW2_PATH "${CMAKE_SOURCE_DIR}/build/release-deps/webview2" CACHE PATH "Path to WebView2 SDK")
 
     if(EXISTS "${WEBVIEW2_PATH}/build/native/include/WebView2.h")
         message(STATUS "Found WebView2 SDK at ${WEBVIEW2_PATH}")
-        include_directories(SYSTEM "${WEBVIEW2_PATH}/build/native/include")
 
         if(CMAKE_SIZEOF_VOID_P EQUAL 8)
             set(WEBVIEW2_ARCH "x64")
@@ -235,15 +250,14 @@ if(PROXYCLAW_ENABLE_WEBVIEW2)
             set(WEBVIEW2_ARCH "x86")
         endif()
 
+        set(PROXYCLAW_WEBVIEW2_LIB "")
         if(EXISTS "${WEBVIEW2_PATH}/build/native/${WEBVIEW2_ARCH}/WebView2LoaderStatic.lib")
             set(PROXYCLAW_WEBVIEW2_LIB
                 "${WEBVIEW2_PATH}/build/native/${WEBVIEW2_ARCH}/WebView2LoaderStatic.lib")
-            list(APPEND PROXYCLAW_LIBRARIES "${PROXYCLAW_WEBVIEW2_LIB}")
             message(STATUS "Using WebView2LoaderStatic.lib")
         elseif(EXISTS "${WEBVIEW2_PATH}/build/native/${WEBVIEW2_ARCH}/WebView2Loader.dll.lib")
             set(PROXYCLAW_WEBVIEW2_LIB
                 "${WEBVIEW2_PATH}/build/native/${WEBVIEW2_ARCH}/WebView2Loader.dll.lib")
-            list(APPEND PROXYCLAW_LIBRARIES "${PROXYCLAW_WEBVIEW2_LIB}")
             add_custom_command(TARGET proxyclaw POST_BUILD
                 COMMAND ${CMAKE_COMMAND} -E copy_if_different
                 "${WEBVIEW2_PATH}/build/native/${WEBVIEW2_ARCH}/WebView2Loader.dll"
@@ -253,13 +267,54 @@ if(PROXYCLAW_ENABLE_WEBVIEW2)
         else()
             message(WARNING "WebView2Loader library not found")
         endif()
+
+        if(PROXYCLAW_WEBVIEW2_LIB)
+            add_library(proxyclaw_webview2 INTERFACE)
+            target_include_directories(proxyclaw_webview2 SYSTEM INTERFACE
+                "${WEBVIEW2_PATH}/build/native/include")
+            target_link_libraries(proxyclaw_webview2 INTERFACE "${PROXYCLAW_WEBVIEW2_LIB}")
+            set(PROXYCLAW_HAS_WEBVIEW2_SDK TRUE)
+        endif()
     else()
         message(WARNING "WebView2 SDK not found at ${WEBVIEW2_PATH}")
     endif()
 endif()
 
+if(PROXYCLAW_HAS_WEBVIEW2_SDK)
+    list(APPEND PROXYCLAW_LIBRARIES proxyclaw_webview2)
+endif()
+
 # Link libraries
-target_link_libraries(proxyclaw ${PROXYCLAW_LIBRARIES})
+target_link_libraries(proxyclaw PRIVATE ${PROXYCLAW_LIBRARIES})
+
+if(PROXYCLAW_ENABLE_PCH AND WIN32)
+    target_precompile_headers(proxyclaw PRIVATE
+        <winsock2.h>
+        <ws2tcpip.h>
+        <windows.h>
+        <algorithm>
+        <array>
+        <atomic>
+        <chrono>
+        <cstdint>
+        <filesystem>
+        <format>
+        <functional>
+        <memory>
+        <mutex>
+        <optional>
+        <shared_mutex>
+        <string>
+        <string_view>
+        <unordered_map>
+        <unordered_set>
+        <utility>
+        <vector>
+        <nlohmann/json.hpp>
+        <quill/Logger.h>
+        <quill/LogMacros.h>
+    )
+endif()
 
 # Copy WinDivert DLL to output directory
 add_custom_command(TARGET proxyclaw POST_BUILD
@@ -276,21 +331,12 @@ add_custom_command(TARGET proxyclaw POST_BUILD
 # the pinned source scripts/prepare_release_deps.py restores. Without it the
 # DLL is not built and hook mode reports itself unavailable at startup.
 # ============================================================
-set(PROXYCLAW_DETOURS_DIR "" CACHE PATH "Microsoft Detours source tree (contains src/detours.h)")
 if(WIN32 AND MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND EXISTS "${PROXYCLAW_DETOURS_DIR}/src/detours.h")
-    set(DETOURS_SRC "${PROXYCLAW_DETOURS_DIR}/src")
-    add_library(detours STATIC
-        ${DETOURS_SRC}/detours.cpp ${DETOURS_SRC}/modules.cpp ${DETOURS_SRC}/disasm.cpp
-        ${DETOURS_SRC}/image.cpp ${DETOURS_SRC}/creatwth.cpp ${DETOURS_SRC}/disolx86.cpp
-        ${DETOURS_SRC}/disolx64.cpp ${DETOURS_SRC}/disolia64.cpp ${DETOURS_SRC}/disolarm.cpp
-        ${DETOURS_SRC}/disolarm64.cpp)
-    target_include_directories(detours SYSTEM PUBLIC ${DETOURS_SRC})
-    target_compile_definitions(detours PRIVATE DETOUR_DEBUG=0)
-    # Upstream builds at /W4 /WX; it is third-party code here.
-    target_compile_options(detours PRIVATE /W3 /wd4091)
+    proxyclaw_add_detours("${PROXYCLAW_DETOURS_DIR}")
 
     add_library(proxyclaw_hook64 SHARED src/hook_dll/hook_dll.cpp src/hook_dll/hook_dll.def)
-    target_include_directories(proxyclaw_hook64 PRIVATE ${CMAKE_SOURCE_DIR}/src)
+    target_include_directories(proxyclaw_hook64 PRIVATE "${CMAKE_SOURCE_DIR}/src")
+    target_compile_definitions(proxyclaw_hook64 PRIVATE ${PROXYCLAW_WIN32_DEFS})
     target_link_libraries(proxyclaw_hook64 PRIVATE detours ws2_32 advapi32)
     target_compile_options(proxyclaw_hook64 PRIVATE ${PROXYCLAW_MSVC_WARNINGS} /EHsc)
     # Same output directory as proxyclaw.exe (both are top-level targets),
@@ -301,25 +347,15 @@ else()
     message(STATUS "Hook-mode DLL not built: set PROXYCLAW_DETOURS_DIR to a Detours source tree")
 endif()
 
-# A GUI executable alone cannot serve the embedded browser. Allow a pinned
-# prebuilt frontend for offline builds, and keep the build directory runnable.
-set(PROXYCLAW_FRONTEND_DIST "${CMAKE_SOURCE_DIR}/frontend/dist" CACHE PATH
-    "Prebuilt frontend directory containing index.html")
-if(PROXYCLAW_ENABLE_WEBVIEW2)
-    if(EXISTS "${PROXYCLAW_FRONTEND_DIST}/index.html")
-        add_custom_command(TARGET proxyclaw POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_directory
-            "${PROXYCLAW_FRONTEND_DIST}" "$<TARGET_FILE_DIR:proxyclaw>/frontend/dist"
-        )
-    else()
-        message(WARNING "GUI assets missing: build frontend/dist or set PROXYCLAW_FRONTEND_DIST before packaging")
-    endif()
-endif()
-
 include(CTest)
 if(BUILD_TESTING AND WIN32)
     add_executable(tcp_redirect_tests tests/test_tcp_redirect.cpp)
-    target_link_libraries(tcp_redirect_tests PRIVATE WinDivert ws2_32)
+    target_include_directories(tcp_redirect_tests PRIVATE
+        "${CMAKE_SOURCE_DIR}/src"
+        "${CMAKE_BINARY_DIR}/generated"
+    )
+    target_compile_definitions(tcp_redirect_tests PRIVATE ${PROXYCLAW_WIN32_DEFS})
+    target_link_libraries(tcp_redirect_tests PRIVATE proxyclaw_windivert ws2_32)
     if(MSVC)
         target_compile_options(tcp_redirect_tests PRIVATE ${PROXYCLAW_MSVC_WARNINGS})
     endif()
@@ -338,9 +374,14 @@ if(BUILD_TESTING AND WIN32)
         if(T_FAKES)
             target_include_directories(${name} BEFORE PRIVATE ${T_FAKES})
         endif()
+        target_include_directories(${name} PRIVATE
+            "${CMAKE_SOURCE_DIR}/src"
+            "${CMAKE_BINARY_DIR}/generated"
+        )
+        target_compile_definitions(${name} PRIVATE ${PROXYCLAW_WIN32_DEFS})
         target_link_libraries(${name} PRIVATE ${T_LIBS})
         if(MSVC)
-            target_compile_options(${name} PRIVATE ${PROXYCLAW_MSVC_WARNINGS} /EHsc)
+            target_compile_options(${name} PRIVATE ${PROXYCLAW_MSVC_WARNINGS} /EHsc /MP)
         endif()
         add_test(NAME ${name} COMMAND ${name}
                  WORKING_DIRECTORY "$<TARGET_FILE_DIR:${name}>")
@@ -401,6 +442,11 @@ if(BUILD_TESTING AND WIN32)
     foreach(harness proxy_health_harness dns_forwarder_harness)
         add_executable(${harness} tests/${harness}.cpp)
         target_include_directories(${harness} BEFORE PRIVATE ${CMAKE_SOURCE_DIR}/tests/network_fakes)
+        target_include_directories(${harness} PRIVATE
+            "${CMAKE_SOURCE_DIR}/src"
+            "${CMAKE_BINARY_DIR}/generated"
+        )
+        target_compile_definitions(${harness} PRIVATE ${PROXYCLAW_WIN32_DEFS})
         target_link_libraries(${harness} PRIVATE asio::asio ws2_32 mswsock)
         if(MSVC)
             target_compile_options(${harness} PRIVATE ${PROXYCLAW_MSVC_WARNINGS} /EHsc)
@@ -453,7 +499,7 @@ if(BUILD_TESTING AND WIN32)
     proxyclaw_unit_test(components_tests
         SOURCES tests/test_components.cpp src/domain/process_tree_manager.cpp
         LIBS quill::quill nlohmann_json::nlohmann_json asio::asio
-             WinDivert ws2_32 mswsock iphlpapi advapi32)
+             proxyclaw_windivert ws2_32 mswsock iphlpapi advapi32)
     add_custom_command(TARGET components_tests POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
         "${PROXYCLAW_WINDIVERT_DIR}/WinDivert.dll" "$<TARGET_FILE_DIR:components_tests>"
@@ -470,7 +516,7 @@ if(BUILD_TESTING AND WIN32)
     # Native window DPI handling. Embeds the production icon and manifest
     # (PerMonitorV2) with the UAC level lowered to asInvoker: the test has no
     # privileged code. Needs the WebView2 headers that webview_app.hpp pulls in.
-    if(PROXYCLAW_ENABLE_WEBVIEW2 AND PROXYCLAW_WEBVIEW2_LIB)
+    if(PROXYCLAW_ENABLE_WEBVIEW2 AND PROXYCLAW_HAS_WEBVIEW2_SDK)
         set(_dpi_res "${CMAKE_BINARY_DIR}/generated/window_dpi_res")
         file(MAKE_DIRECTORY "${_dpi_res}")
         file(READ "${CMAKE_SOURCE_DIR}/assets/proxyclaw.manifest" _manifest)
@@ -482,7 +528,7 @@ if(BUILD_TESTING AND WIN32)
         proxyclaw_unit_test(window_dpi_tests
             SOURCES tests/test_window_dpi.cpp "${_dpi_res}/test.rc"
             FAKES ${CMAKE_SOURCE_DIR}/tests/network_fakes
-            LIBS "${PROXYCLAW_WEBVIEW2_LIB}" dwmapi shell32 user32 gdi32 ole32)
+            LIBS proxyclaw_webview2 dwmapi shell32 user32 gdi32 ole32)
         if(MSVC)
             target_link_options(window_dpi_tests PRIVATE /MANIFEST:NO)
         endif()

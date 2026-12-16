@@ -4,9 +4,9 @@
 //
 // Build (VS2022 dev prompt):
 //   cl /EHsc /std:c++latest /utf-8 /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0A00 /DNOMINMAX ^
-//      /I../src /I../WinDivert-2.2.2-A/include /I"%VCPKG_ROOT%/installed/x64-windows/include" ^
+//      /I../src /I../build/release-deps/WinDivert-2.2.2-A/include /I"%VCPKG_ROOT%/installed/x64-windows/include" ^
 //      test_components.cpp ^
-//      /link /LIBPATH:"%VCPKG_ROOT%/installed/x64-windows/lib" /LIBPATH:../WinDivert-2.2.2-A/x64 ^
+//      /link /LIBPATH:"%VCPKG_ROOT%/installed/x64-windows/lib" /LIBPATH:../build/release-deps/WinDivert-2.2.2-A/x64 ^
 //            ws2_32.lib WinDivert.lib
 //
 // WinDivert is needed only for the syn_parker pool tests (header types); no

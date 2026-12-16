@@ -11,13 +11,13 @@ ProxyClaw is derived from Clew v0.10.0 by ymonster: <https://github.com/ymonster
 - Source: <https://github.com/basil00/Divert>
 - License: LGPL v3 (or GPL v2 at the user's choice)
 - Usage: `WinDivert.dll` + `WinDivert64.sys` are shipped in the release zip and loaded at runtime.
-- Original license text: [`WinDivert-2.2.2-A/LICENSE`](WinDivert-2.2.2-A/LICENSE)
+- Original license text: `licenses/WinDivert-LICENSE.txt` in release archives (restored to `build/release-deps/WinDivert-2.2.2-A/LICENSE` by `scripts/prepare_release_deps.py`; upstream: <https://github.com/basil00/WinDivert/blob/v2.2.2/LICENSE>)
 
 ### Microsoft Detours
 
 - Source: <https://github.com/microsoft/Detours> (commit `1dbd4ea2`)
 - License: MIT, Copyright (c) Microsoft Corporation
-- Usage: compiled into `proxyclaw_hook64.dll`, the DLL that hook interception mode (`interception.mode = "hook"`) loads into proxied processes.
+- Usage: compiled into `proxyclaw_hook64.dll` and `proxyclaw_hook32.dll`, the DLLs that hook interception mode (`interception.mode = "hook"`) loads into 64-bit and 32-bit (WOW64) proxied processes.
 
 The hook-mode design (inject a DLL, rewrite `connect` to a local relay registered over a named pipe, carry the DLL into child processes) follows ProxyLane by threatexpert (MIT, <https://github.com/threatexpert/proxyLane>). No ProxyLane code is included.
 

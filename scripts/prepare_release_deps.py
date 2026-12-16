@@ -94,6 +94,11 @@ def main():
     for name in ('WinDivert.dll', 'WinDivert.lib', 'WinDivert64.sys'):
         if not (destination / 'WinDivert-2.2.2-A/x64' / name).is_file():
             raise RuntimeError(f'Missing WinDivert runtime/import library: {name}')
+    for rel in ('WinDivert-2.2.2-A/include/windivert.h',
+                'WinDivert-2.2.2-A/LICENSE',
+                'webview2/LICENSE.txt'):
+        if not (destination / rel).is_file():
+            raise RuntimeError(f'Missing required SDK file: {destination / rel}')
     print(json.dumps({'webview2': str(destination / 'webview2'),
                       'windivert': str(destination / 'WinDivert-2.2.2-A/x64'),
                       'detours': str(detours_dir)}))

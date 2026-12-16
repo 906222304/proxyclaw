@@ -29,7 +29,7 @@ export const ROUTE_REASONS: Record<string, string> = {
   ipv6_blocked: 'IPv6 已阻断，回落 IPv4 走代理',
   ipv6_no_egress: '代理无法访问 IPv6，已阻断并回落 IPv4',
   hook_skip_wow64: 'Hook 模式未注入（32 位进程缺少 32 位 DLL），连接直连',
-  hook_skip_restricted: 'Hook 模式未注入（AppContainer / 低完整性沙盒进程），连接直连',
+  hook_skip_restricted: 'Hook 模式未注入：AppContainer / 受限令牌 / 低完整性沙盒进程（如浏览器渲染沙盒通常无直接联网；若有直连套接字则保持直连）',
   hook_skip_signed_only: 'Hook 模式未注入（进程仅允许加载微软/商店签名模块），连接直连',
   hook_skip_open_failed: 'Hook 模式未注入（受保护进程或权限不足，无法打开进程），连接直连',
   hook_skip_failed: 'Hook 模式注入失败（远程加载 DLL 失败或超时），连接直连',

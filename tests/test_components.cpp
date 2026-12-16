@@ -31,9 +31,11 @@
 #include <string_view>
 #include <vector>
 #include <cassert>
+#include <chrono>
 #include <functional>
 #include <future>
 #include <sstream>
+#include <system_error>
 #include <thread>
 
 #include "core/log.hpp"
@@ -49,6 +51,8 @@
 #include "core/system_dns.hpp"
 #include "udp/udp_port_tracker.hpp"
 #include "udp/socks5_udp_session.hpp"
+#include "domain/process_tree_manager.hpp"
+#include "proxy/relay.hpp"
 
 // ============================================================
 // Minimal test framework
@@ -1867,6 +1871,162 @@ TEST(store_package_identity_survives_version_upgrade) {
     AutoRule plain = make_rule("plain", "curl.exe");
     nlohmann::json j_plain = plain;
     ASSERT_FALSE(j_plain.contains("package_family_name"));
+}
+
+// ============================================================
+// 9. v0.19.2 log governance, off-strand prefetch, relay error classification
+// ============================================================
+
+TEST(tree_inherited_burst_aggregation_and_reset) {
+    flat_tree tree;
+    FILETIME ft{};
+    add_test_entry(tree, 4, 0, ft, L"System");
+    uint32_t parent_idx = add_test_entry(tree, 100, 4, ft, L"codex.exe");
+
+    rule_engine_v3 engine;
+    const AutoRule rule = make_rule("codex", "codex.exe", /*hack_tree=*/true, /*group=*/2);
+    engine.set_auto_rules({rule});
+
+    const auto t0 = std::chrono::steady_clock::now();
+    ASSERT_TRUE(engine.on_process_start(tree, parent_idx, t0).has_value());
+    // Direct Auto-matched does not enter Tree-inherited burst map.
+    ASSERT_EQ(engine.inherit_log_key_count(), size_t{0});
+
+    uint32_t c1 = add_test_entry(tree, 200, 100, ft, L"bash.exe");
+    ASSERT_TRUE(engine.on_process_start(tree, c1, t0).has_value());
+    ASSERT_TRUE(tree.at(c1).has_flag(clew::entry_flags::TREE_INHERITED));
+    ASSERT_EQ(engine.inherit_log_key_count(), size_t{1});
+
+    // Repeat within 60s (case-insensitive exe name) is suppressed from INFO.
+    const auto d1 = engine.record_tree_inherit_log(rule.id, "BASH.EXE", t0 + std::chrono::seconds(10));
+    ASSERT_FALSE(d1.emit_info);
+    ASSERT_EQ(d1.prior_suppressed, uint32_t{0});
+
+    uint32_t c2 = add_test_entry(tree, 201, 100, ft, L"BASH.EXE");
+    ASSERT_TRUE(engine.on_process_start(tree, c2, t0 + std::chrono::seconds(20)).has_value());
+    ASSERT_EQ(engine.inherit_log_key_count(), size_t{1});
+
+    const auto d2 = engine.record_tree_inherit_log(rule.id, "bash.exe", t0 + std::chrono::seconds(59));
+    ASSERT_FALSE(d2.emit_info);
+
+    // Next window (>= 60s) emits INFO carrying the suppressed count (3) from previous window.
+    const auto t1 = t0 + std::chrono::seconds(60);
+    const auto d3 = engine.record_tree_inherit_log(rule.id, "bash.exe", t1);
+    ASSERT_TRUE(d3.emit_info);
+    ASSERT_EQ(d3.prior_suppressed, uint32_t{3});
+
+    // Subsequent window with zero suppressions emits INFO with prior_suppressed == 0.
+    const auto d4 = engine.record_tree_inherit_log(rule.id, "bash.exe", t1 + std::chrono::seconds(60));
+    ASSERT_TRUE(d4.emit_info);
+    ASSERT_EQ(d4.prior_suppressed, uint32_t{0});
+
+    // Suppress once, then verify set_auto_rules() resets the burst aggregator state.
+    const auto d5 = engine.record_tree_inherit_log(rule.id, "bash.exe", t1 + std::chrono::seconds(70));
+    ASSERT_FALSE(d5.emit_info);
+    engine.set_auto_rules({rule});
+    ASSERT_EQ(engine.inherit_log_key_count(), size_t{0});
+
+    const auto d6 = engine.record_tree_inherit_log(rule.id, "bash.exe", t1 + std::chrono::seconds(71));
+    ASSERT_TRUE(d6.emit_info);
+    ASSERT_EQ(d6.prior_suppressed, uint32_t{0});
+
+    // Bounded key map stays <= kMaxInheritLogKeys (256).
+    const auto t2 = t1 + std::chrono::seconds(100);
+    for (int i = 0; i < 300; ++i) {
+        const auto res = engine.record_tree_inherit_log(
+            rule.id, "tool_" + std::to_string(i) + ".exe", t2 + std::chrono::milliseconds(i));
+        ASSERT_TRUE(res.emit_info);
+    }
+    ASSERT_EQ(engine.inherit_log_key_count(), clew::rule_engine_v3::kMaxInheritLogKeys);
+
+    engine.set_auto_rules({});
+    ASSERT_EQ(engine.inherit_log_key_count(), size_t{0});
+}
+
+TEST(process_tree_manager_prefetch_and_resolve_pid_now) {
+    using clew::domain::process_tree_manager;
+    using clew::domain::prefetched_pid_chain;
+
+    const prefetched_pid_chain empty = process_tree_manager::prefetch_live_chain(0);
+    ASSERT_EQ(empty.target_pid, DWORD{0});
+    ASSERT_EQ(empty.target_live_psn, clew::INVALID_PSN);
+    ASSERT_TRUE(empty.chain.empty());
+
+    const DWORD self_pid = GetCurrentProcessId();
+    const prefetched_pid_chain prefetched = process_tree_manager::prefetch_live_chain(self_pid, 3);
+    ASSERT_EQ(prefetched.target_pid, self_pid);
+    ASSERT_TRUE(prefetched.target_live_psn != clew::INVALID_PSN);
+    ASSERT_FALSE(prefetched.chain.empty());
+    ASSERT_TRUE(prefetched.chain.size() <= size_t{3});
+    ASSERT_EQ(prefetched.chain[0].pid, self_pid);
+    ASSERT_EQ(prefetched.chain[0].psn, prefetched.target_live_psn);
+
+    // Clamp max_depth to 1..16.
+    const prefetched_pid_chain depth1 = process_tree_manager::prefetch_live_chain(self_pid, 0);
+    ASSERT_EQ(depth1.chain.size(), size_t{1});
+    const prefetched_pid_chain depth16 = process_tree_manager::prefetch_live_chain(self_pid, 99);
+    ASSERT_FALSE(depth16.chain.empty());
+    ASSERT_TRUE(depth16.chain.size() <= size_t{16});
+
+    asio::io_context ioc;
+    auto strand = asio::make_strand(ioc);
+    process_tree_manager mgr(ioc, strand);
+
+    ASSERT_FALSE(mgr.resolve_pid_now(0, &prefetched));
+    ASSERT_TRUE(mgr.resolve_pid_now(self_pid, &prefetched));
+    const uint32_t idx = mgr.tree().find_by_pid(self_pid);
+    ASSERT_TRUE(idx != INVALID_IDX);
+    ASSERT_EQ(mgr.tree().at(idx).psn, prefetched.target_live_psn);
+
+    // Known-PID verification using prefetched PSN succeeds without re-resolving.
+    ASSERT_TRUE(mgr.resolve_pid_now(self_pid, &prefetched));
+    ASSERT_EQ(mgr.tree().at(mgr.tree().find_by_pid(self_pid)).psn, prefetched.target_live_psn);
+
+    // Stale PSN in tree + prefetched live PSN detects PID recycling and replaces entry.
+    const uint64_t stale_psn = prefetched.target_live_psn + 1;
+    mgr.tree().add_entry(self_pid, 0, stale_psn, ROOT_PSN_SENTINEL, FILETIME{}, L"stale.exe");
+    ASSERT_EQ(mgr.tree().at(mgr.tree().find_by_pid(self_pid)).psn, stale_psn);
+    ASSERT_TRUE(mgr.resolve_pid_now(self_pid, &prefetched));
+    ASSERT_EQ(mgr.tree().at(mgr.tree().find_by_pid(self_pid)).psn, prefetched.target_live_psn);
+
+    ioc.poll();
+}
+
+TEST(relay_classify_pipe_error) {
+    using clew::RelayPipeLogLevel;
+    using clew::classify_relay_pipe_error;
+
+    const asio::error_code ok{};
+    const asio::error_code eof = asio::error::eof;
+    const asio::error_code aborted = asio::error::operation_aborted;
+    const asio::error_code rst = asio::error::connection_reset;
+    const asio::error_code conn_aborted = asio::error::connection_aborted;
+    const asio::error_code netname_deleted(64, std::system_category());
+    const asio::error_code win_conn_aborted(1236, std::system_category());
+    const asio::error_code timed_out = asio::error::timed_out;
+
+    ASSERT_EQ(classify_relay_pipe_error(ok, 0, false), RelayPipeLogLevel::none);
+    ASSERT_EQ(classify_relay_pipe_error(eof, 0, false), RelayPipeLogLevel::none);
+    ASSERT_EQ(classify_relay_pipe_error(eof, 1024, false), RelayPipeLogLevel::none);
+    ASSERT_EQ(classify_relay_pipe_error(aborted, 0, false), RelayPipeLogLevel::none);
+
+    // Collateral errors while peer_closing == true are silenced.
+    ASSERT_EQ(classify_relay_pipe_error(rst, 0, true), RelayPipeLogLevel::none);
+    ASSERT_EQ(classify_relay_pipe_error(rst, 512, true), RelayPipeLogLevel::none);
+    ASSERT_EQ(classify_relay_pipe_error(timed_out, 0, true), RelayPipeLogLevel::none);
+
+    // Normal peer resets after transferring bytes demote to debug.
+    ASSERT_EQ(classify_relay_pipe_error(rst, 1, false), RelayPipeLogLevel::debug);
+    ASSERT_EQ(classify_relay_pipe_error(conn_aborted, 256, false), RelayPipeLogLevel::debug);
+    ASSERT_EQ(classify_relay_pipe_error(netname_deleted, 64, false), RelayPipeLogLevel::debug);
+    ASSERT_EQ(classify_relay_pipe_error(win_conn_aborted, 64, false), RelayPipeLogLevel::debug);
+
+    // Zero-byte resets and unexpected transport errors stay warn.
+    ASSERT_EQ(classify_relay_pipe_error(rst, 0, false), RelayPipeLogLevel::warn);
+    ASSERT_EQ(classify_relay_pipe_error(conn_aborted, 0, false), RelayPipeLogLevel::warn);
+    ASSERT_EQ(classify_relay_pipe_error(netname_deleted, 0, false), RelayPipeLogLevel::warn);
+    ASSERT_EQ(classify_relay_pipe_error(win_conn_aborted, 0, false), RelayPipeLogLevel::warn);
+    ASSERT_EQ(classify_relay_pipe_error(timed_out, 1024, false), RelayPipeLogLevel::warn);
 }
 
 // ============================================================

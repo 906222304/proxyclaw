@@ -28,7 +28,7 @@ const HOOK_SKIP_META: Partial<Record<HookStatus, HookSkipPresentation>> = {
   },
   restricted: {
     label: '未注入：沙盒',
-    tooltip: 'Hook 模式未注入：AppContainer / 低完整性沙盒进程，其连接保持直连',
+    tooltip: 'Hook 模式未注入：AppContainer / 受限令牌 / 低完整性沙盒进程（如浏览器渲染沙盒通常无直接联网；若有直连套接字则保持直连）',
     tone: 'warning',
   },
   signed_only: {

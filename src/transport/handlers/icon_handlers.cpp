@@ -49,6 +49,7 @@ void handle_icon(const httplib::Request& req, httplib::Response& res, const api_
     // of /api/. Icons are keyed by PID, which Windows reuses, so the browser
     // must not serve an old process's icon for a new one; the frontend keeps
     // its own cache.
+    res.status = 200;
     res.set_content(
         std::string(reinterpret_cast<const char*>(png->data()), png->size()),
         "image/png");

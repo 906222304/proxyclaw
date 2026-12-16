@@ -21,6 +21,7 @@ enum class inject_status : uint8_t {
     signed_only,  // Microsoft / Store binary signature mitigation
     open_failed,  // OpenProcess failed (protected / PPL / access denied / gone)
     failed,       // remote LoadLibraryW failed or timed out
+    system_host,  // Windows console host (System32\conhost.exe): skipped intentionally
 };
 
 inline const char* inject_status_name(inject_status s) noexcept {
@@ -32,6 +33,7 @@ inline const char* inject_status_name(inject_status s) noexcept {
     case inject_status::signed_only: return "signed_only";
     case inject_status::open_failed: return "open_failed";
     case inject_status::failed:      return "failed";
+    case inject_status::system_host: return "system_host";
     }
     return "failed";
 }
@@ -43,7 +45,7 @@ inline bool inject_status_is_uninjected(inject_status s) noexcept {
 }
 
 // Connection `route_reason` string for a proxied process that Hook mode could
-// not inject (returns nullptr when injected or pending).
+// not inject (returns nullptr when injected, pending, or system_host).
 inline const char* hook_skip_reason_name(inject_status s) noexcept {
     switch (s) {
     case inject_status::wow64:       return "hook_skip_wow64";
@@ -52,7 +54,8 @@ inline const char* hook_skip_reason_name(inject_status s) noexcept {
     case inject_status::open_failed: return "hook_skip_open_failed";
     case inject_status::failed:      return "hook_skip_failed";
     case inject_status::pending:
-    case inject_status::injected:    return nullptr;
+    case inject_status::injected:
+    case inject_status::system_host: return nullptr;
     }
     return nullptr;
 }

@@ -45,11 +45,15 @@ If loading the WinDivert kernel driver is not possible (anti-cheat software, ent
 **Common symptoms & checks**:
 
 1. **A process is skipped or not injected**: check the Hook skip-reason breakdown in **Settings → Engine Status** or the badge next to the process:
-   - **Sandbox skipped (`restricted`)**: AppContainer / low-integrity processes (some browser renderers, Store sandboxes) block user-mode DLL injection;
+   - **Sandbox skipped (`restricted`)**: AppContainer, restricted-token (`IsTokenRestricted`), or low-integrity processes (some browser renderers, Store sandboxes, sandboxed CLI helpers), as well as processes whose token lacks read/execute ACL access to the ProxyClaw DLL path, are marked `restricted` and skipped for user-mode DLL injection;
    - **Signed-only skipped (`signed_only`)**: processes enforcing `ProcessSignaturePolicy` (Microsoft/Store-signed only) or PPL refuse unsigned DLLs;
+   - **System console host (`System32\conhost.exe`)**: skipped cleanly since v0.19.2 (`system_host`) without counting as an error or appearing in `skip_reasons`;
    - **32-bit processes (WOW64)**: supported natively since v0.17 via `proxyclaw_hook32.dll` (make sure both `proxyclaw_hook64.dll` and `proxyclaw_hook32.dll` sit beside `proxyclaw.exe`);
-   - **Injection failed (`failed` / `open_failed`)**: often caused by antivirus blocking `CreateRemoteThread` / `LoadLibraryW`; add the ProxyClaw folder to your AV exclusions.
-2. **DNS resolution in Hook mode (v0.19+)**:
+   - **Injection failed (`failed` / `open_failed`)**: often caused by antivirus blocking `CreateRemoteThread` / `LoadLibraryW`; add the ProxyClaw folder to your AV exclusions and check `[HOOK] ... win32_error=...` in `proxyclaw.log` for the exact Win32 error code.
+2. **Sandboxed CLI child processes marked `restricted` (e.g. Codex Windows Sandbox, v0.19.2+)**:
+   - **Why**: when ProxyClaw sits in a **user-private directory** (such as Desktop `%USERPROFILE%\Desktop` or `Downloads`), its NTFS ACL typically grants read access only to your full user token, Administrators, and SYSTEM — denying read/execute access to a child process running with a restricted sandbox token. Since v0.19.2, ProxyClaw preflights target processes with `IsTokenRestricted` and an `AccessCheck` on `proxyclaw_hook64.dll` / `proxyclaw_hook32.dll`, marking unreadable installs as `restricted` upfront instead of failing remote `LoadLibraryW` (`ERROR_ACCESS_DENIED`).
+   - **Fix**: if sandboxed CLI children require Hook DLL injection, place the portable ProxyClaw folder under a **world-readable path** (for example `D:\Tools\ProxyClaw`, or `C:\Program Files\ProxyClaw` if you also want logon autostart) so sandbox tokens are not blocked by private-folder ACLs. Note that strict sandboxes running with an active restricted token (`IsTokenRestricted`) or AppContainer isolation are still intentionally skipped as `restricted` in Hook mode (keeping their sockets direct); if strictly sandboxed CLI children must also be proxied, switch back to **WinDivert mode** (kernel/WFP interception requires no DLL injection).
+3. **DNS resolution in Hook mode (v0.19+)**:
    - `getaddrinfo` / `GetAddrInfoW` / `GetAddrInfoExW` and direct UDP/TCP:53 from proxied processes are resolved to real IPs over `\\.\pipe\proxyclaw-hook-dns-v1` through that process's proxy group without touching Windows NIC DNS settings;
    - Single-label hosts, built-in LAN suffixes (`.local`, `.lan`, `.home.arpa`, `.internal`, `.localdomain`), and custom `dns.bypass_suffixes` bypass to local OS resolution;
    - If the upstream proxy is unreachable, proxied processes fail closed to prevent leaks; if the host exits or the pipe is unavailable, hooks fail open to the original Winsock resolver.
@@ -95,7 +99,7 @@ Since v0.19, ProxyClaw **never modifies Windows network adapter DNS settings** (
 
 ## 6. Reading logs & one-click diagnostics export (v0.18+)
 
-- **Log file**: `proxyclaw.log` beside `proxyclaw.exe`. Switch **Settings → Log Level** to `debug` (live, no restart).
+- **Log file**: `proxyclaw.log` beside `proxyclaw.exe`. Switch **Settings → Log Level** to `debug` (live, no restart). Since v0.19.2, logs preserve raw UTF-8 paths and process names (no `\xHH` escapes), demote fast `<50 ms` `2xx` read-only polling GETs, sub-5 ms tree resolves, and post-transfer peer resets to `debug`, and fold repeated `Tree-inherited` bursts over a 60 s window so the 20,000-line diagnostics ZIP captures far longer real-world history.
 - **Diagnostics ZIP**: click **Export Diagnostics** in **Settings → Engine Status** (`GET /api/diagnostics/export`) to download a single sanitized archive containing `summary.json` (runtime stats, DNS/Hook/resource-cap counters, process & connection summary), `config.sanitized.json` (SOCKS5 passwords automatically replaced with `[REDACTED]`), and recent logs.
 
 **Common log keywords**:

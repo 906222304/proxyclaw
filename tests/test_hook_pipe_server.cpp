@@ -2,6 +2,7 @@
 // verifies normal CallNamedPipeW round-trips, bounded timeout on stalled
 // clients that never read their reply, and prompt stop() cancellation.
 #include "hook/hook_pipe_server.hpp"
+#include "hook/hook_pipe_client.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -184,6 +185,57 @@ void dns_pipe_round_trip() {
     srv.stop();
 }
 
+void concurrent_burst_retries_pipe_busy() {
+    const std::wstring name = unique_pipe(L"burst");
+    pipe_server srv(
+        [](const request& req, DWORD client_pid) {
+            std::this_thread::sleep_for(5ms);
+            return echo_handler(req, client_pid);
+        },
+        name, 2000);
+    CHECK(srv.start(2));
+
+    constexpr int kThreads = 24;
+    std::atomic<int> ok_count{0};
+    std::vector<std::thread> workers;
+    workers.reserve(kThreads);
+    for (int i = 0; i < kThreads; ++i) {
+        workers.emplace_back([&, i] {
+            SetLastError(0x1357u);
+            request req = make_req(static_cast<uint16_t>(43000 + i));
+            reply rep{};
+            if (clew::hook::call_pipe_with_retry(
+                    name.c_str(), &req, static_cast<DWORD>(sizeof(req)),
+                    &rep, static_cast<DWORD>(sizeof(rep)), 3000) &&
+                GetLastError() == 0x1357u &&
+                rep.magic == kMagic &&
+                static_cast<verdict>(rep.verdict) == verdict::proxy &&
+                rep.relay_port == static_cast<uint16_t>(43000 + i)) {
+                ok_count.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+    }
+    for (auto& t : workers) t.join();
+    srv.stop();
+
+    CHECK(ok_count.load() == kThreads);
+    CHECK(srv.requests() == static_cast<uint64_t>(kThreads));
+    CHECK(srv.rejected() == 0);
+
+    // Dead/absent pipe fails fast (does not wait out timeout_ms) and preserves GetLastError.
+    SetLastError(0x2468u);
+    request req = make_req(43999);
+    reply rep{};
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool dead_ok = clew::hook::call_pipe_with_retry(
+        unique_pipe(L"absent").c_str(), &req, static_cast<DWORD>(sizeof(req)),
+        &rep, static_cast<DWORD>(sizeof(rep)), 5000);
+    const auto elapsed = std::chrono::steady_clock::now() - t0;
+    CHECK(!dead_ok);
+    CHECK(GetLastError() == 0x2468u);
+    CHECK(elapsed < 500ms);
+}
+
 } // namespace
 
 int main() {
@@ -192,6 +244,7 @@ int main() {
         {"stalled client times out and frees the pipe worker", stalled_client_times_out_and_releases_worker},
         {"stop() cancels stalled drain waits promptly", stop_cancels_stalled_drain_promptly},
         {"dns_pipe_server round-trips dns_request and dns_reply", dns_pipe_round_trip},
+        {"concurrent burst retries ERROR_PIPE_BUSY to 100% success", concurrent_burst_retries_pipe_busy},
     };
     int failures = 0;
     for (const auto& [name, test] : cases) {

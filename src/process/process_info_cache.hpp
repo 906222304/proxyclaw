@@ -120,7 +120,7 @@ public:
         }
         lru_.emplace_front(key, std::move(val));
         map_.emplace(key, lru_.begin());
-        peak_ = std::max(peak_, map_.size());
+        peak_ = (std::max)(peak_, map_.size());
     }
 
     // Convenience helper for sync-resolve, which already fetches the full image

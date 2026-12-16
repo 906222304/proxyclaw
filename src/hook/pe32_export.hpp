@@ -34,7 +34,7 @@ template <typename ReadFn>
 inline std::optional<std::string> read_cstr(ReadFn&& read_at, uint32_t rva,
                                             std::size_t max_len = 128) {
     std::array<char, 128> buf{};
-    const std::size_t cap = std::min(max_len, buf.size());
+    const std::size_t cap = (std::min)(max_len, buf.size());
     if (read_at(rva, buf.data(), cap)) {
         const void* nul = std::memchr(buf.data(), '\0', cap);
         if (!nul) return std::nullopt;

@@ -56,8 +56,8 @@ public:
     //   Deletes the task. start_minimized is ignored. Deleting an already absent
     //   task is treated as success.
     //
-    // Throws api_exception{io_error} when schtasks.exe cannot be started or
-    // returns an unexpected failure.
+    // Throws api_exception{io_error} when Task Scheduler / schtasks.exe cannot
+    // be started or returns an unexpected failure.
     //
     // Throws api_exception{conflict} with details.code ==
     // "unsafe_install_location" when enabling is refused because the exe's

@@ -30,6 +30,7 @@ inline const char* hook_status_for_entry(const process_entry& e,
     if (!hook_statuses || !e.is_proxied() || e.pid <= 4) return nullptr;
     const auto it = hook_statuses->find(hook::process_key{e.pid, e.psn});
     if (it == hook_statuses->end()) return hook::inject_status_name(hook::inject_status::pending);
+    if (it->second == hook::inject_status::system_host) return nullptr;
     return hook::inject_status_name(it->second);
 }
 

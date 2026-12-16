@@ -58,6 +58,12 @@ namespace clew {
 
 namespace domain {
 
+struct prefetched_pid_chain {
+    DWORD target_pid{0};
+    uint64_t target_live_psn{INVALID_PSN};
+    std::vector<live_process_info> chain; // [0] = target_pid, [1] = parent, ...
+};
+
 class process_tree_manager {
 public:
     using strand_type = asio::strand<asio::io_context::executor_type>;
@@ -90,6 +96,9 @@ public:
     // --- ETW entry point (single dispatch, called on strand after ETW thread posts) ---
     void apply_etw_event_on_strand(const etw_process_event& evt);
 
+    // --- Off-strand OS query prefetch (safe from any thread, never touches tree_) ---
+    [[nodiscard]] static prefetched_pid_chain prefetch_live_chain(DWORD pid, int max_depth = 3);
+
     // --- SOCKET-layer fallback (caller must be inside strand) ---
     // Resolve a PID the tree hasn't seen yet: query it and any unknown
     // ancestors from the OS, insert them top-down, and classify. The WinDivert
@@ -98,7 +107,7 @@ public:
     // ~1-2s ETW ProcessStart latency. Returns true if `pid` is in the tree
     // afterwards; false means "not resolvable", i.e. pass the connection
     // through exactly as before this fallback existed.
-    bool resolve_pid_now(DWORD pid);
+    bool resolve_pid_now(DWORD pid, const prefetched_pid_chain* prefetched = nullptr);
 
     // --- Config sync ---
     void apply_auto_rules_from_config(const std::vector<AutoRule>& rules);

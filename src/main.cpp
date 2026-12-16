@@ -101,7 +101,7 @@ static clew::cli_options parse_args(int argc, char* argv[]) {
 }
 
 static void setup_logger() {
-    quill::Backend::start();
+    quill::Backend::start(clew::make_quill_backend_options());
 
     // Always log next to proxyclaw.exe so the file is predictable regardless of
     // launcher cwd (Task Scheduler, double-click, shell — all deposit cwd
@@ -216,7 +216,7 @@ static int run_app(int argc, char** argv, HINSTANCE hinstance, bool default_gui_
         clew::app a{opts, hinstance};
         return a.run();
     } catch (const std::exception& e) {
-        PC_LOG_ERROR("Startup failed: {}", e.what());
+        PC_LOG_ERROR("Startup failed: {}", clew::ensure_utf8(e.what()));
         return 1;
     }
 }

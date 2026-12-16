@@ -60,7 +60,7 @@ public:
             return false;
         }
         map_.emplace(k, entry{f, now});
-        peak_ = std::max(peak_, map_.size());
+        peak_ = (std::max)(peak_, map_.size());
         ++published_;
         return true;
     }

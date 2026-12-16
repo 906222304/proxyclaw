@@ -18,6 +18,11 @@
 #include <unordered_set>
 #include <optional>
 #include <algorithm>
+#include <cctype>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <iterator>
 #include "core/log.hpp"
 #include "core/string_hash.hpp"
 
@@ -149,6 +154,7 @@ public:
     void set_auto_rules(const std::vector<AutoRule>& rules) {
         ++config_version_;
         auto_rules_ = rules;
+        inherit_log_state_.clear();
         std::erase_if(exclusions_, [this](const auto& kv) {
             return std::none_of(auto_rules_.begin(), auto_rules_.end(),
                                 [&kv](const AutoRule& r) { return r.id == kv.first; });
@@ -338,7 +344,9 @@ public:
 
     // Check a newly started process against auto rules.
     // Called from ETW ProcessStart handler.
-    std::optional<std::string> on_process_start(flat_tree& tree, uint32_t idx) {
+    std::optional<std::string> on_process_start(
+        flat_tree& tree, uint32_t idx,
+        std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now()) {
         const auto& entry = tree.at(idx);
         if (!entry.alive) return std::nullopt;
         std::string name(entry.name_u8);
@@ -386,9 +394,23 @@ public:
             if (!first) { first = &rule; first_inherited = kind.tree; }
         }
         if (first) {
-            PC_LOG_INFO("[RULE] {} PID={} ({}) → rule '{}' group={}",
-                         first_inherited ? "Tree-inherited" : "Auto-matched",
-                         entry.pid, name, first->name, first->proxy_group_id);
+            if (!first_inherited) {
+                PC_LOG_INFO("[RULE] Auto-matched PID={} ({}) → rule '{}' group={}",
+                            entry.pid, name, first->name, first->proxy_group_id);
+            } else {
+                const auto decision = record_tree_inherit_log(first->id, name, now);
+                if (!decision.emit_info) {
+                    PC_LOG_DEBUG("[RULE] Tree-inherited PID={} ({}) → rule '{}' group={}",
+                                 entry.pid, name, first->name, first->proxy_group_id);
+                } else if (decision.prior_suppressed > 0) {
+                    PC_LOG_INFO("[RULE] Tree-inherited PID={} ({}) → rule '{}' group={} (+{} similar in last 60s)",
+                                entry.pid, name, first->name, first->proxy_group_id,
+                                decision.prior_suppressed);
+                } else {
+                    PC_LOG_INFO("[RULE] Tree-inherited PID={} ({}) → rule '{}' group={}",
+                                entry.pid, name, first->name, first->proxy_group_id);
+                }
+            }
             return first->id;
         }
 
@@ -720,10 +742,87 @@ public:
         return std::nullopt;
     }
 
+    struct InheritLogDecision {
+        bool     emit_info{true};
+        uint32_t prior_suppressed{0};
+    };
+
+    static constexpr std::chrono::seconds kInheritLogWindow{60};
+    static constexpr std::size_t          kMaxInheritLogKeys{256};
+
+    [[nodiscard]] InheritLogDecision record_tree_inherit_log(
+        std::string_view rule_id,
+        std::string_view exe_name,
+        std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now()) {
+        InheritLogKey key;
+        key.rule_id.assign(rule_id);
+        key.exe_lower.resize(exe_name.size());
+        for (std::size_t i = 0; i < exe_name.size(); ++i) {
+            key.exe_lower[i] = static_cast<char>(
+                std::tolower(static_cast<unsigned char>(exe_name[i])));
+        }
+
+        if (auto it = inherit_log_state_.find(key); it != inherit_log_state_.end()) {
+            auto& st = it->second;
+            if (now - st.window_start < kInheritLogWindow) {
+                ++st.suppressed;
+                return {false, 0};
+            }
+            const uint32_t prior = st.suppressed;
+            st.window_start = now;
+            st.suppressed = 0;
+            return {true, prior};
+        }
+
+        if (inherit_log_state_.size() >= kMaxInheritLogKeys) {
+            std::erase_if(inherit_log_state_, [now](const auto& kv) {
+                return (now - kv.second.window_start) >= kInheritLogWindow;
+            });
+            if (inherit_log_state_.size() >= kMaxInheritLogKeys) {
+                auto oldest = inherit_log_state_.begin();
+                for (auto it = std::next(oldest); it != inherit_log_state_.end(); ++it) {
+                    if (it->second.window_start < oldest->second.window_start) {
+                        oldest = it;
+                    }
+                }
+                if (oldest != inherit_log_state_.end()) {
+                    inherit_log_state_.erase(oldest);
+                }
+            }
+        }
+
+        inherit_log_state_.emplace(std::move(key), InheritLogState{now, 0});
+        return {true, 0};
+    }
+
+    [[nodiscard]] std::size_t inherit_log_key_count() const noexcept {
+        return inherit_log_state_.size();
+    }
+
 private:
+    struct InheritLogKey {
+        std::string rule_id;
+        std::string exe_lower;
+        bool operator==(const InheritLogKey&) const noexcept = default;
+    };
+
+    struct InheritLogKeyHash {
+        std::size_t operator()(const InheritLogKey& k) const noexcept {
+            const std::size_t h1 = std::hash<std::string>{}(k.rule_id);
+            const std::size_t h2 = std::hash<std::string>{}(k.exe_lower);
+            return h1 ^ (h2 + static_cast<std::size_t>(0x9e3779b9u) + (h1 << 6) + (h1 >> 2));
+        }
+    };
+
+    struct InheritLogState {
+        std::chrono::steady_clock::time_point window_start{};
+        uint32_t suppressed{0};
+    };
+
     std::vector<AutoRule> auto_rules_;
     // rule id -> pid -> psn of the excluded process (see exclude_pid).
     string_map<std::unordered_map<DWORD, uint64_t>> exclusions_;
+    std::unordered_map<InheritLogKey, InheritLogState, InheritLogKeyHash> inherit_log_state_;
 
     const AutoRule* find_rule(std::string_view rule_id) const {
         for (const auto& r : auto_rules_) if (r.id == rule_id) return &r;

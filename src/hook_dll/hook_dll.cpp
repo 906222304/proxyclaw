@@ -48,7 +48,8 @@
 #include <unordered_map>
 #include <vector>
 
-#include "hook/hook_injector.hpp"   // process_is_restricted / _wow64 / _requires_signed_images
+#include "hook/hook_injector.hpp"   // process_is_restricted / _wow64 / _requires_signed_images / _system_console_host
+#include "hook/hook_pipe_client.hpp"
 #include "hook/hook_protocol.hpp"
 
 #ifndef AI_FQDN
@@ -470,11 +471,9 @@ void forget_pending_recv_for_socket(SOCKET s) {
 bool ask_host(request& req, reply& rep) {
     req.magic = kMagic;
     req.version = kVersion;
-    DWORD got = 0;
-    const DWORD saved = GetLastError();
-    const BOOL ok = CallNamedPipeW(kPipeName, &req, sizeof(req), &rep, sizeof(rep), &got, 1000);
-    SetLastError(saved);
-    return ok && got == sizeof(rep) && rep.magic == kMagic;
+    return call_pipe_with_retry(kPipeName, &req, static_cast<DWORD>(sizeof(req)),
+                                &rep, static_cast<DWORD>(sizeof(rep)), 1000) &&
+           rep.magic == kMagic;
 }
 
 // --- Connect & UDP send rewriting -------------------------------------------
@@ -1138,12 +1137,9 @@ bool ask_host_dns(dns_request& req, dns_reply& rep) {
     req.magic   = kMagic;
     req.version = kVersion;
     req.type    = static_cast<uint32_t>(msg_type::resolve_host);
-    DWORD got = 0;
-    const DWORD saved = GetLastError();
-    const BOOL ok = CallNamedPipeW(kDnsPipeName, &req, static_cast<DWORD>(sizeof(req)),
-                                   &rep, static_cast<DWORD>(sizeof(rep)), &got, 6000);
-    SetLastError(saved);
-    return ok && got == sizeof(rep) && rep.magic == kMagic;
+    return call_pipe_with_retry(kDnsPipeName, &req, static_cast<DWORD>(sizeof(req)),
+                                &rep, static_cast<DWORD>(sizeof(rep)), 6000) &&
+           rep.magic == kMagic;
 }
 
 bool ascii_ieq(const char* a, size_t n, const char* lit) {
@@ -1628,7 +1624,11 @@ void WSAAPI hook_freeaddrinfoex(PADDRINFOEXW ai) {
 // imports when the host says it is proxied and it can actually load it.
 void carry_into_child(const PROCESS_INFORMATION& pi) {
     if (!g_dll_ansi[0]) return;
-    if (process_is_restricted(pi.hProcess) || process_requires_signed_images(pi.hProcess)) return;
+    if (process_is_system_console_host(pi.hProcess) ||
+        process_is_restricted(pi.hProcess) ||
+        process_requires_signed_images(pi.hProcess)) {
+        return;
+    }
 
     const bool child_wow64 = process_is_wow64(pi.hProcess);
 #ifdef _WIN64

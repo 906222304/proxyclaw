@@ -69,7 +69,8 @@ public:
             case inject_status::signed_only: ++c.signed_only; break;
             case inject_status::open_failed: ++c.open_failed; break;
             case inject_status::failed:      ++c.failed;      break;
-            case inject_status::pending:     break;
+            case inject_status::pending:
+            case inject_status::system_host: break;
             }
         }
         return c;

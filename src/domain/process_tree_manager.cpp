@@ -1,5 +1,6 @@
 #include "domain/process_tree_manager.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <system_error>
 #include <utility>
@@ -186,7 +187,43 @@ void process_tree_manager::apply_etw_event_on_strand(const etw_process_event& ev
 
 // --- SOCKET-layer fallback ---
 
-bool process_tree_manager::resolve_pid_now(DWORD pid) {
+prefetched_pid_chain process_tree_manager::prefetch_live_chain(DWORD pid, int max_depth) {
+    prefetched_pid_chain out;
+    if (pid == 0) return out;
+
+    out.target_pid = pid;
+    max_depth = std::clamp(max_depth, 1, 16);
+
+    live_process_info first;
+    if (!query_live_process(pid, first)) {
+        out.target_live_psn = query_live_psn(pid);
+        return out;
+    }
+
+    out.target_live_psn = first.psn;
+    out.chain.reserve(static_cast<std::size_t>(max_depth));
+    out.chain.push_back(std::move(first));
+
+    for (int depth = 1; depth < max_depth; ++depth) {
+        const DWORD parent = out.chain.back().parent_pid;
+        if (parent == 0) break;
+        bool seen = false;
+        for (const auto& existing : out.chain) {
+            if (existing.pid == parent) {
+                seen = true;
+                break;
+            }
+        }
+        if (seen) break;
+
+        live_process_info info;
+        if (!query_live_process(parent, info)) break;
+        out.chain.push_back(std::move(info));
+    }
+    return out;
+}
+
+bool process_tree_manager::resolve_pid_now(DWORD pid, const prefetched_pid_chain* prefetched) {
     if (pid == 0) return false;
     if (const uint32_t known = tree_.find_by_pid(pid); known != INVALID_IDX) {
         // Known PID, but is it the same process? ETW STOP arrives 1-2s late,
@@ -194,7 +231,9 @@ bool process_tree_manager::resolve_pid_now(DWORD pid) {
         // fresh curls landed on a dead predecessor's entry and went direct).
         // One OpenProcess + PSN read per CONNECT settles it; when the process
         // cannot be opened we keep the entry we have.
-        const uint64_t live_psn = query_live_psn(pid);
+        const uint64_t live_psn = (prefetched && prefetched->target_pid == pid)
+            ? prefetched->target_live_psn
+            : query_live_psn(pid);
         if (live_psn == INVALID_PSN || live_psn == tree_.at(known).psn) return true;
         PC_LOG_INFO("[TreeMgr] PID {} recycled before its ETW STOP arrived "
                     "(tree PSN={}, live PSN={}); re-resolving",
@@ -209,6 +248,14 @@ bool process_tree_manager::resolve_pid_now(DWORD pid) {
     // unredirected, so the whole path must stay free of anything O(tree).
     const auto t_begin = std::chrono::steady_clock::now();
 
+    auto find_prefetched = [prefetched](DWORD target) -> const live_process_info* {
+        if (!prefetched) return nullptr;
+        for (const auto& item : prefetched->chain) {
+            if (item.pid == target) return &item;
+        }
+        return nullptr;
+    };
+
     // Walk up from the connecting process, collecting every ancestor the tree
     // doesn't know yet. The whole chain matters, not just the connecting PID:
     // git-remote-https.exe inherits its rule from git.exe, which was spawned
@@ -222,12 +269,24 @@ bool process_tree_manager::resolve_pid_now(DWORD pid) {
     DWORD cursor = pid;
     for (int depth = 0; depth < kMaxChainDepth; ++depth) {
         live_process_info info;
-        if (!query_live_process(cursor, info)) break;
+        if (const auto* cached = find_prefetched(cursor)) {
+            info = *cached;
+        } else if (!query_live_process(cursor, info)) {
+            break;
+        }
         chain.push_back(std::move(info));
 
         const DWORD parent = chain.back().parent_pid;
         if (parent == 0) break;                               // no parent
         if (tree_.find_by_pid(parent) != INVALID_IDX) break;  // anchored in tree
+        bool seen = false;
+        for (const auto& existing : chain) {
+            if (existing.pid == parent) {
+                seen = true;
+                break;
+            }
+        }
+        if (seen) break;
         cursor = parent;
     }
 
@@ -243,7 +302,14 @@ bool process_tree_manager::resolve_pid_now(DWORD pid) {
     const DWORD top_parent_pid = chain.back().parent_pid;
     if (top_parent_pid != 0) {
         live_process_info ancestor;
-        if (query_live_process(top_parent_pid, ancestor)) {
+        bool got_ancestor = false;
+        if (const auto* cached = find_prefetched(top_parent_pid)) {
+            ancestor = *cached;
+            got_ancestor = true;
+        } else {
+            got_ancestor = query_live_process(top_parent_pid, ancestor);
+        }
+        if (got_ancestor) {
             // Alive, so its real PSN is authoritative. If the tree has no entry
             // under that PSN, link_or_orphan parks the child and the parent's
             // own ETW START drains it later.
@@ -303,9 +369,15 @@ bool process_tree_manager::resolve_pid_now(DWORD pid) {
 
     const auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
                                 std::chrono::steady_clock::now() - t_begin).count();
-    PC_LOG_INFO("[TreeMgr] Sync-resolved PID={} name='{}' chain={} proxied={} in {}us",
-                pid, tree_.at(idx).name_u8, chain.size(),
-                tree_.at(idx).is_proxied(), elapsed_us);
+    if (elapsed_us >= 5000) {
+        PC_LOG_INFO("[TreeMgr] Sync-resolved PID={} name='{}' chain={} proxied={} in {}us",
+                    pid, tree_.at(idx).name_u8, chain.size(),
+                    tree_.at(idx).is_proxied(), elapsed_us);
+    } else {
+        PC_LOG_DEBUG("[TreeMgr] Sync-resolved PID={} name='{}' chain={} proxied={} in {}us",
+                     pid, tree_.at(idx).name_u8, chain.size(),
+                     tree_.at(idx).is_proxied(), elapsed_us);
+    }
     return true;
 }
 
@@ -341,7 +413,7 @@ void process_tree_manager::handle_start_or_rundown(const etw_process_event& evt,
     // 5. Rule engine + push.
     auto matched = rules_.on_process_start(tree_, new_idx);
     if (matched) {
-        PC_LOG_INFO("[TreeMgr] Auto-matched: PID={} PSN={} rule='{}' group={}",
+        PC_LOG_DEBUG("[TreeMgr] Auto-matched: PID={} PSN={} rule='{}' group={}",
                      evt.pid, evt.psn, *matched, tree_.at(new_idx).group_id);
     }
     if (notify) {

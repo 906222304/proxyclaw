@@ -5,6 +5,8 @@
 #include <cstring>
 #include <future>
 #include <set>
+#include <string_view>
+#include <utility>
 
 #include "core/exe_paths.hpp"
 #include "core/ip_family.hpp"
@@ -19,6 +21,7 @@ constexpr auto  kSweepPeriod         = std::chrono::seconds(1);
 constexpr auto  kDecisionTimeout     = std::chrono::seconds(2);
 constexpr DWORD kDnsResolveTimeoutMs = 5500;
 constexpr DWORD kDnsPipeIoTimeoutMs  = 2000;
+constexpr int   kControlPipeThreads  = 16;
 constexpr int   kDnsPipeThreads      = 16;
 
 uint32_t v4_host_order(const uint8_t* b) {
@@ -108,7 +111,7 @@ bool mode::start(const std::filesystem::path& dll64, const std::filesystem::path
 
     pipe_ = std::make_unique<pipe_server>(
         [this](const request& req, DWORD pid) { return on_request(req, pid); });
-    if (!pipe_->start()) {
+    if (!pipe_->start(kControlPipeThreads)) {
         udp_relay_.stop();
         acceptor_v4_.stop();
         acceptor_v6_.stop();
@@ -179,13 +182,25 @@ reply mode::on_request(const request& req, DWORD client_pid) {
         udp_relay_.on_socket_close(client_pid, req.src_port, req.family);
         return make_reply(verdict::direct);
     }
+
+    domain::prefetched_pid_chain prefetched;
+    if (type == msg_type::child) {
+        if (req.child_pid != 0 && req.child_pid != self_pid_) {
+            prefetched = domain::process_tree_manager::prefetch_live_chain(req.child_pid, 3);
+        }
+    } else if (type == msg_type::connect || type == msg_type::udp_send) {
+        if (client_pid != 0 && client_pid != self_pid_) {
+            prefetched = domain::prefetched_pid_chain{client_pid, query_live_psn(client_pid), {}};
+        }
+    }
+
     auto done = std::make_shared<std::promise<reply>>();
     auto fut = done->get_future();
-    asio::post(strand_, [this, req, client_pid, type, done] {
+    asio::post(strand_, [this, req, client_pid, type, done, prefetched = std::move(prefetched)] {
         try {
-            if (type == msg_type::connect)           done->set_value(decide_connect(req, client_pid));
-            else if (type == msg_type::udp_send)     done->set_value(decide_udp(req, client_pid));
-            else if (type == msg_type::child)        done->set_value(decide_child(client_pid, req.child_pid));
+            if (type == msg_type::connect)           done->set_value(decide_connect(req, client_pid, &prefetched));
+            else if (type == msg_type::udp_send)     done->set_value(decide_udp(req, client_pid, &prefetched));
+            else if (type == msg_type::child)        done->set_value(decide_child(client_pid, req.child_pid, &prefetched));
             else if (type == msg_type::child_failed) done->set_value(on_child_failed(client_pid, req.child_pid));
             else                                     done->set_value(make_reply(verdict::direct));
         } catch (...) {
@@ -215,12 +230,17 @@ dns_reply mode::on_dns_request(const dns_request& req, DWORD client_pid) {
     std::string host(req.host, req.host_len);
     if (host.find('\0') != std::string::npos) return make_dns_reply(verdict::direct);
 
+    domain::prefetched_pid_chain prefetched;
+    if (client_pid != 0 && client_pid != self_pid_) {
+        prefetched = domain::prefetched_pid_chain{client_pid, query_live_psn(client_pid), {}};
+    }
+
     // Quick strand check: only proxied processes get proxied DNS resolution.
     auto pid_done = std::make_shared<std::promise<dns_pid_decision>>();
     auto pid_fut = pid_done->get_future();
-    asio::post(strand_, [this, client_pid, pid_done] {
+    asio::post(strand_, [this, client_pid, pid_done, prefetched = std::move(prefetched)] {
         try {
-            pid_done->set_value(classify_dns_pid(client_pid));
+            pid_done->set_value(classify_dns_pid(client_pid, &prefetched));
         } catch (...) {
             pid_done->set_value(dns_pid_decision{});
         }
@@ -330,9 +350,10 @@ dns_reply mode::on_dns_request(const dns_request& req, DWORD client_pid) {
 // ---------------------------------------------------------------------------
 // Strand side.
 
-mode::dns_pid_decision mode::classify_dns_pid(DWORD pid) {
+mode::dns_pid_decision mode::classify_dns_pid(DWORD pid,
+                                              const domain::prefetched_pid_chain* prefetched) {
     if (pid == 0 || pid == self_pid_) return {};
-    if (!tree_mgr_.resolve_pid_now(pid)) return {};
+    if (!tree_mgr_.resolve_pid_now(pid, prefetched)) return {};
     const auto& tree = tree_mgr_.tree();
     const uint32_t idx = tree.find_by_pid(pid);
     if (idx == INVALID_IDX) return {};
@@ -341,7 +362,8 @@ mode::dns_pid_decision mode::classify_dns_pid(DWORD pid) {
     return dns_pid_decision{true, entry.group_id};
 }
 
-reply mode::decide_connect(const request& req, DWORD pid) {
+reply mode::decide_connect(const request& req, DWORD pid,
+                           const domain::prefetched_pid_chain* prefetched) {
     DecisionRecord rec;
     rec.pid = pid;
     rec.reason = decision_reason::not_proxied;
@@ -356,7 +378,7 @@ reply mode::decide_connect(const request& req, DWORD pid) {
     if (pid == self_pid_) return direct(decision_reason::self);
     if (!v6 && is_v4_unroutable(v4_host_order(req.dst))) return direct(decision_reason::global_exclude);
 
-    if (!tree_mgr_.resolve_pid_now(pid)) return direct(decision_reason::unknown_pid);
+    if (!tree_mgr_.resolve_pid_now(pid, prefetched)) return direct(decision_reason::unknown_pid);
     const auto& tree = tree_mgr_.tree();
     const uint32_t idx = tree.find_by_pid(pid);
     if (idx == INVALID_IDX) return direct(decision_reason::unknown_pid);
@@ -442,7 +464,8 @@ reply mode::decide_connect(const request& req, DWORD pid) {
     return make_reply(verdict::proxy, relay);
 }
 
-reply mode::decide_udp(const request& req, DWORD pid) {
+reply mode::decide_udp(const request& req, DWORD pid,
+                       const domain::prefetched_pid_chain* prefetched) {
     DecisionRecord rec;
     rec.pid = pid;
     rec.reason = decision_reason::not_proxied;
@@ -459,7 +482,7 @@ reply mode::decide_udp(const request& req, DWORD pid) {
     if (!v6 && is_v4_udp_unroutable(v4_host_order(req.dst)))
         return direct(decision_reason::global_exclude);
 
-    if (!tree_mgr_.resolve_pid_now(pid)) return direct(decision_reason::unknown_pid);
+    if (!tree_mgr_.resolve_pid_now(pid, prefetched)) return direct(decision_reason::unknown_pid);
     const auto& tree = tree_mgr_.tree();
     const uint32_t idx = tree.find_by_pid(pid);
     if (idx == INVALID_IDX) return direct(decision_reason::unknown_pid);
@@ -529,10 +552,11 @@ reply mode::decide_udp(const request& req, DWORD pid) {
     return make_reply(verdict::proxy, relay);
 }
 
-reply mode::decide_child(DWORD parent, DWORD child) {
+reply mode::decide_child(DWORD parent, DWORD child,
+                         const domain::prefetched_pid_chain* prefetched) {
     // The child is suspended and not in the tree yet (ETW is ~1-2 s behind):
     // resolve it now, which classifies it with its ancestors' rules.
-    if (child == 0 || child == self_pid_ || !tree_mgr_.resolve_pid_now(child)) {
+    if (child == 0 || child == self_pid_ || !tree_mgr_.resolve_pid_now(child, prefetched)) {
         n_child_skip_.fetch_add(1);
         return make_reply(verdict::direct);
     }
@@ -598,12 +622,18 @@ void mode::record(const request& req, DWORD pid, decision_proto proto, DecisionR
 void mode::publish_wanted_now() {
     if (!running_) return;
     std::vector<key> wanted;
+    std::unordered_map<uint32_t, std::string> names;
     for (const auto& e : tree_mgr_.tree().entries()) {
-        if (e.alive && e.is_proxied() && e.pid != self_pid_ && e.pid > 4)
+        if (e.alive && e.is_proxied() && e.pid != self_pid_ && e.pid > 4) {
             wanted.emplace_back(e.pid, e.psn);
+            if (e.name_u8[0] != '\0') {
+                names.try_emplace(e.pid, e.name_u8);
+            }
+        }
     }
     {
         std::lock_guard lock(inj_mu_);
+        wanted_names_ = std::move(names);
         tracker_.publish_wanted(std::move(wanted));
     }
     inj_cv_.notify_one();
@@ -625,13 +655,17 @@ void mode::schedule_sweep() {
 // so it never runs on the strand.
 
 void mode::injector_loop(std::stop_token st) {
+    constexpr std::size_t kMaxLoggedSkips = 256;
+    std::set<std::pair<std::string, inject_result>> logged_skips;
     while (!st.stop_requested()) {
         inject_tracker::sweep_batch batch;
+        std::unordered_map<uint32_t, std::string> names;
         {
             std::unique_lock lock(inj_mu_);
             inj_cv_.wait(lock, st, [this] { return tracker_.dirty(); });
             if (st.stop_requested()) return;
             batch = tracker_.take_wanted();
+            names = wanted_names_;
         }
         std::set<key> live(batch.wanted.begin(), batch.wanted.end());
         bool changed = false;
@@ -641,9 +675,13 @@ void mode::injector_loop(std::stop_token st) {
                 std::lock_guard lock(inj_mu_);
                 if (tracker_.is_done(k)) continue;
             }
-            const auto r = inject_into(k.first, dll_path_, dll32_path_);
+            const auto nit = names.find(k.first);
+            const std::string proc_name =
+                (nit != names.end() && !nit->second.empty()) ? nit->second : std::string("?");
+            DWORD last_err = 0;
+            const auto r = inject_into(k.first, dll_path_, dll32_path_, &last_err);
             if (r == inject_result::exited) {
-                PC_LOG_DEBUG("[HOOK] PID {} exited before injection", k.first);
+                PC_LOG_DEBUG("[HOOK] PID {} ({}) exited before injection", k.first, proc_name);
                 continue;
             }
             const auto status = [](inject_result res) noexcept {
@@ -654,6 +692,7 @@ void mode::injector_loop(std::stop_token st) {
                 case inject_result::restricted:  return inject_status::restricted;
                 case inject_result::signed_only: return inject_status::signed_only;
                 case inject_result::open_failed: return inject_status::open_failed;
+                case inject_result::system_host: return inject_status::system_host;
                 case inject_result::failed:      return inject_status::failed;
                 }
                 return inject_status::failed;
@@ -666,18 +705,34 @@ void mode::injector_loop(std::stop_token st) {
             switch (r) {
             case inject_result::ok:
                 n_inject_ok_.fetch_add(1);
-                PC_LOG_INFO("[HOOK] injected PID {}", k.first);
+                PC_LOG_INFO("[HOOK] injected PID {} ({})", k.first, proc_name);
+                break;
+            case inject_result::system_host:
+                PC_LOG_DEBUG("[HOOK] skipping system console host PID {} ({})",
+                             k.first, proc_name);
                 break;
             case inject_result::wow64:
             case inject_result::restricted:
-            case inject_result::signed_only:
+            case inject_result::signed_only: {
                 n_inject_skip_.fetch_add(1);
-                PC_LOG_INFO("[HOOK] PID {} not injected ({}): its connections stay direct",
-                            k.first, inject_result_name(r));
+                const std::pair<std::string, inject_result> skip_key{proc_name, r};
+                const bool first_log =
+                    !logged_skips.contains(skip_key) &&
+                    logged_skips.size() < kMaxLoggedSkips &&
+                    logged_skips.insert(skip_key).second;
+                if (first_log) {
+                    PC_LOG_INFO("[HOOK] PID {} ({}) not injected ({}): its connections stay direct",
+                                k.first, proc_name, inject_result_name(r));
+                } else {
+                    PC_LOG_DEBUG("[HOOK] PID {} ({}) not injected ({}): its connections stay direct",
+                                 k.first, proc_name, inject_result_name(r));
+                }
                 break;
+            }
             default:
                 n_inject_fail_.fetch_add(1);
-                PC_LOG_WARN("[HOOK] injecting PID {} failed ({})", k.first, inject_result_name(r));
+                PC_LOG_WARN("[HOOK] injecting PID {} ({}) failed ({}, win32_error={})",
+                            k.first, proc_name, inject_result_name(r), last_err);
                 break;
             }
         }

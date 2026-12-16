@@ -41,6 +41,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -109,10 +110,14 @@ private:
 
     reply     on_request(const request& req, DWORD client_pid);           // pipe threads
     dns_reply on_dns_request(const dns_request& req, DWORD client_pid);   // dns pipe threads
-    dns_pid_decision classify_dns_pid(DWORD pid);                         // strand
-    reply decide_connect(const request& req, DWORD pid);                  // strand
-    reply decide_udp(const request& req, DWORD pid);                      // strand
-    reply decide_child(DWORD parent, DWORD child);                        // strand
+    dns_pid_decision classify_dns_pid(DWORD pid,
+                                      const domain::prefetched_pid_chain* prefetched = nullptr); // strand
+    reply decide_connect(const request& req, DWORD pid,
+                         const domain::prefetched_pid_chain* prefetched = nullptr);            // strand
+    reply decide_udp(const request& req, DWORD pid,
+                     const domain::prefetched_pid_chain* prefetched = nullptr);                // strand
+    reply decide_child(DWORD parent, DWORD child,
+                       const domain::prefetched_pid_chain* prefetched = nullptr);              // strand
     reply on_child_failed(DWORD parent, DWORD child);                     // strand
     void  record(const request& req, DWORD pid, decision_proto proto, DecisionRecord& rec);
     void  notify_status_changed();
@@ -151,6 +156,7 @@ private:
     mutable std::mutex inj_mu_;
     std::condition_variable_any inj_cv_;
     inject_tracker tracker_;
+    std::unordered_map<uint32_t, std::string> wanted_names_;
     std::jthread injector_;
 
     std::atomic<uint64_t> n_proxy_{0}, n_direct_{0}, n_block_{0},

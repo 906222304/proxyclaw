@@ -1,15 +1,21 @@
 // Hook mode: flow table, inject tracker, PE32 export lookup, and wire format.
 #include "hook/hook_flow_table.hpp"
 #include "hook/hook_inject_tracker.hpp"
+#include "hook/hook_injector.hpp"
 #include "hook/hook_protocol.hpp"
 #include "hook/hook_udp_table.hpp"
 #include "hook/pe32_export.hpp"
+
+#include <aclapi.h>
+#include <sddl.h>
 
 #include <cstddef>
 #include <cstring>
 #include <iostream>
 #include <set>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 #include <vector>
 
 using namespace std::chrono_literals;
@@ -345,6 +351,111 @@ static void udp_index_cap_and_idle_eviction() {
     CHECK(idx.size() == 1 && idx.has_port(51003));
 }
 
+static void system_host_and_console_path_checks() {
+    using clew::hook::inject_result;
+    using clew::hook::inject_status;
+    using clew::hook::inject_tracker;
+
+    CHECK(std::string(clew::hook::inject_status_name(inject_status::system_host)) == "system_host");
+    CHECK(std::string(clew::hook::inject_result_name(inject_result::system_host)) == "system_host");
+    CHECK(!clew::hook::inject_status_is_uninjected(inject_status::system_host));
+    CHECK(clew::hook::hook_skip_reason_name(inject_status::system_host) == nullptr);
+
+    inject_tracker tr;
+    const inject_tracker::key p_sys{555, 5};
+    CHECK(tr.publish_wanted({p_sys}) == 1);
+    const auto b = tr.take_wanted();
+    tr.mark_swept(p_sys, b.gen, inject_status::system_host);
+    CHECK(tr.status_of(p_sys) == inject_status::system_host);
+    const auto c = tr.count_statuses();
+    CHECK(c.injected == 0 && c.wow64 == 0 && c.restricted == 0 &&
+          c.signed_only == 0 && c.open_failed == 0 && c.failed == 0);
+
+    constexpr std::wstring_view sys32 = L"C:\\Windows\\System32";
+    constexpr std::wstring_view wow64 = L"C:\\Windows\\SysWOW64";
+    CHECK(clew::hook::is_trusted_system_console_host_path(
+        L"C:\\Windows\\System32\\conhost.exe", sys32));
+    CHECK(clew::hook::is_trusted_system_console_host_path(
+        L"c:\\windows\\system32\\CONHOST.EXE", L"C:\\Windows\\System32\\"));
+    CHECK(clew::hook::is_trusted_system_console_host_path(
+        L"C:\\Windows\\SysWOW64\\conhost.exe", sys32, wow64));
+    CHECK(!clew::hook::is_trusted_system_console_host_path(
+        L"D:\\foo\\conhost.exe", sys32, wow64));
+    CHECK(!clew::hook::is_trusted_system_console_host_path(
+        L"C:\\Windows\\System32\\sub\\conhost.exe", sys32, wow64));
+    CHECK(!clew::hook::is_trusted_system_console_host_path(
+        L"C:\\Windows\\System32sub\\conhost.exe", sys32, wow64));
+    CHECK(!clew::hook::is_trusted_system_console_host_path(
+        L"C:\\Windows\\System32\\conhost.exe.evil", sys32, wow64));
+    CHECK(!clew::hook::is_trusted_system_console_host_path(
+        L"C:\\Windows\\System32\\cmd.exe", sys32, wow64));
+    CHECK(!clew::hook::is_trusted_system_console_host_path(
+        L"\\conhost.exe", L""));
+}
+
+#ifdef _WIN64
+static void set_protected_dacl(const std::wstring& path, const wchar_t* sddl) {
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    CHECK(ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        sddl, SDDL_REVISION_1, &sd, nullptr) != FALSE);
+    PACL dacl = nullptr;
+    BOOL present = FALSE;
+    BOOL defaulted = FALSE;
+    const BOOL got_dacl = GetSecurityDescriptorDacl(sd, &present, &dacl, &defaulted);
+    CHECK(got_dacl != FALSE && present != FALSE);
+    const DWORD rc = SetNamedSecurityInfoW(
+        const_cast<wchar_t*>(path.c_str()), SE_FILE_OBJECT,
+        DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+        nullptr, nullptr, dacl, nullptr);
+    LocalFree(sd);
+    CHECK(rc == ERROR_SUCCESS);
+}
+
+static void dll_access_precheck() {
+    wchar_t tmp_dir[MAX_PATH]{};
+    const DWORD n = GetTempPathW(static_cast<DWORD>(sizeof(tmp_dir) / sizeof(tmp_dir[0])), tmp_dir);
+    CHECK(n > 0 && n < MAX_PATH);
+    const std::wstring path =
+        std::wstring(tmp_dir, static_cast<std::size_t>(n)) +
+        L"proxyclaw_hook_acl_test_" + std::to_wstring(GetCurrentProcessId()) + L".dll";
+
+    // Missing file fails open so normal LoadLibraryW error reporting applies.
+    DeleteFileW(path.c_str());
+    CHECK(clew::hook::process_can_access_dll(GetCurrentProcess(), path));
+
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE | WRITE_DAC, 0, nullptr,
+                           CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    CHECK(f != INVALID_HANDLE_VALUE);
+    CloseHandle(f);
+
+    struct file_cleanup {
+        std::wstring p;
+        ~file_cleanup() {
+            PSECURITY_DESCRIPTOR sd = nullptr;
+            if (ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    L"D:P(A;;FA;;;WD)", SDDL_REVISION_1, &sd, nullptr)) {
+                PACL dacl = nullptr;
+                BOOL present = FALSE, defaulted = FALSE;
+                if (GetSecurityDescriptorDacl(sd, &present, &dacl, &defaulted) && present) {
+                    SetNamedSecurityInfoW(
+                        const_cast<wchar_t*>(p.c_str()), SE_FILE_OBJECT,
+                        DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                        nullptr, nullptr, dacl, nullptr);
+                }
+                LocalFree(sd);
+            }
+            DeleteFileW(p.c_str());
+        }
+    } guard{path};
+
+    set_protected_dacl(path, L"D:P(A;;FA;;;WD)");
+    CHECK(clew::hook::process_can_access_dll(GetCurrentProcess(), path));
+
+    set_protected_dacl(path, L"D:P(D;;FRFX;;;WD)(A;;FA;;;WD)");
+    CHECK(!clew::hook::process_can_access_dll(GetCurrentProcess(), path));
+}
+#endif
+
 int main() {
     const std::pair<const char*, void(*)()> cases[] = {
         {"a flow is taken once", taken_once},
@@ -358,6 +469,10 @@ int main() {
         {"PE32 export lookup resolves x86 symbols and rejects forwarded/PE64", pe32_export_lookup},
         {"udp relay index separates families, reuses slots, and honors close grace", udp_index_reuse_and_families},
         {"udp relay index enforces cap and idle expiry", udp_index_cap_and_idle_eviction},
+        {"system_host status invariants and trusted conhost path matching", system_host_and_console_path_checks},
+#ifdef _WIN64
+        {"process_can_access_dll enforces DLL read/execute DACL", dll_access_precheck},
+#endif
     };
     int failures = 0;
     for (const auto& [name, test] : cases) {

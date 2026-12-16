@@ -81,7 +81,7 @@ if(PROXYCLAW_HOOK32_ONLY)
 
     add_library(proxyclaw_hook32 SHARED src/hook_dll/hook_dll.cpp src/hook_dll/hook_dll32.def)
     target_include_directories(proxyclaw_hook32 PRIVATE ${CMAKE_SOURCE_DIR}/src)
-    target_link_libraries(proxyclaw_hook32 PRIVATE detours ws2_32)
+    target_link_libraries(proxyclaw_hook32 PRIVATE detours ws2_32 advapi32)
     target_compile_options(proxyclaw_hook32 PRIVATE ${PROXYCLAW_MSVC_WARNINGS} /EHsc)
 
     add_executable(hook32_probe tests/hook32_probe.cpp)
@@ -210,6 +210,10 @@ set(PROXYCLAW_LIBRARIES
     ws2_32
     iphlpapi
     bcrypt
+    ole32
+    oleaut32
+    taskschd
+    advapi32
     WinDivert
     quill::quill
     nlohmann_json::nlohmann_json
@@ -287,7 +291,7 @@ if(WIN32 AND MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND EXISTS "${PROXYCLAW_DETOUR
 
     add_library(proxyclaw_hook64 SHARED src/hook_dll/hook_dll.cpp src/hook_dll/hook_dll.def)
     target_include_directories(proxyclaw_hook64 PRIVATE ${CMAKE_SOURCE_DIR}/src)
-    target_link_libraries(proxyclaw_hook64 PRIVATE detours ws2_32)
+    target_link_libraries(proxyclaw_hook64 PRIVATE detours ws2_32 advapi32)
     target_compile_options(proxyclaw_hook64 PRIVATE ${PROXYCLAW_MSVC_WARNINGS} /EHsc)
     # Same output directory as proxyclaw.exe (both are top-level targets),
     # where the host looks for it and package_local.py picks up *.dll.
@@ -359,7 +363,8 @@ if(BUILD_TESTING AND WIN32)
         SOURCES tests/test_udp_first_packet.cpp)
     # Hook mode: flow table + pipe wire format + control pipe server.
     proxyclaw_unit_test(hook_flow_table_tests
-        SOURCES tests/test_hook_flow_table.cpp)
+        SOURCES tests/test_hook_flow_table.cpp
+        LIBS advapi32)
     proxyclaw_unit_test(hook_pipe_server_tests
         SOURCES tests/test_hook_pipe_server.cpp
         FAKES ${CMAKE_SOURCE_DIR}/tests/network_fakes
@@ -446,9 +451,9 @@ if(BUILD_TESTING AND WIN32)
     # SYN parker pool, policy table, SOCKS5 UDP session, system DNS state).
     # Uses the real Quill logger; WinDivert only for header types.
     proxyclaw_unit_test(components_tests
-        SOURCES tests/test_components.cpp
+        SOURCES tests/test_components.cpp src/domain/process_tree_manager.cpp
         LIBS quill::quill nlohmann_json::nlohmann_json asio::asio
-             WinDivert ws2_32 mswsock iphlpapi)
+             WinDivert ws2_32 mswsock iphlpapi advapi32)
     add_custom_command(TARGET components_tests POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
         "${PROXYCLAW_WINDIVERT_DIR}/WinDivert.dll" "$<TARGET_FILE_DIR:components_tests>"

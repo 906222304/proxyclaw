@@ -3,6 +3,8 @@
 // ProxyClaw logging wrapper over quill.
 // All source files use PC_LOG_* macros; logger pointer is global singleton.
 
+#include "core/utf8_utils.hpp"
+
 #include "quill/Backend.h"
 #include "quill/Frontend.h"
 #include "quill/LogMacros.h"
@@ -16,6 +18,12 @@ namespace clew {
 
 // Global logger — set once in main(), used everywhere via macros below.
 inline quill::Logger* g_logger = nullptr;
+
+[[nodiscard]] inline quill::BackendOptions make_quill_backend_options() {
+    quill::BackendOptions opts;
+    opts.check_printable_char = &is_log_printable_byte;
+    return opts;
+}
 
 inline quill::LogLevel parse_log_level(const std::string& s) {
     if (s == "debug" || s == "trace") return quill::LogLevel::Debug;

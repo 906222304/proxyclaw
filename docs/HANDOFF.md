@@ -93,6 +93,6 @@
 
 ## 构建与验证
 
-- 完整构建和所有测试都在 `.github/workflows/release.yml` 里。push / PR 触发构建和测试；推送 `v*` tag 会发布 Release。
-- C++ 头库依赖由根目录 `vcpkg.json` manifest 管理，SDK 依赖（WinDivert / Detours / WebView2）用 `python scripts/prepare_release_deps.py` 准备，Python 测试依赖在根目录 `pyproject.toml` 声明；CMake 将 `version.hpp` 与 `version.ts` 生成在 `build/generated/` 中；`PROXYCLAW_LIBRARIES` 链接 `ole32 oleaut32 taskschd advapi32`，Hook DLL 与 `hook_flow_table_tests` 链接 `advapi32`。
-- 打包用 `scripts/package_local.py`，产物必须同时包含 `proxyclaw_hook64.dll` 与 `proxyclaw_hook32.dll`。
+- 完整构建和所有测试都在 `.github/workflows/release.yml` 里。push / PR 触发构建和测试；推送 `v*` tag 会发布 Release。CI 通过 `actions/cache` 缓存 `.cache/release-deps`（`prepare_release_deps.py --cache-dir`）与 `.cache/vcpkg-archives`（`VCPKG_DEFAULT_BINARY_CACHE`），并对 `cmake --build` 与 `ctest` 启用 `--parallel 4`。
+- C++ 头库依赖由根目录 `vcpkg.json` manifest 管理，SDK 依赖（WinDivert / Detours / WebView2）由 `python scripts/prepare_release_deps.py` 准备至 `build/release-deps/`（已移除旧 `scripts/release.py`、`windows-vcpkg` preset、`src/ui/third_party/WebView2/` 与 `WinDivert-2.2.2-A/`，保留 `src/ui/third_party/webview2.nupkg`），Python 测试依赖在根目录 `pyproject.toml` 声明；`CMakeLists.txt` 采用目标级属性（无全局 include/define）并启用 `PROXYCLAW_ENABLE_PCH` 预编译头与 `/MP`；版本常量生成在 `build/generated/` 中；`PROXYCLAW_LIBRARIES` 链接 `ole32 oleaut32 taskschd advapi32`，Hook DLL 与 `hook_flow_table_tests` 链接 `advapi32`。
+- 打包统一使用 `scripts/package_local.py`（配合 `tests/test_packaging_scripts.py`）：通过 `--deps-dir`（默认 `build/release-deps`）复制 `licenses/`、排除编译期 `assets/`，并确保产物同时包含 `proxyclaw_hook64.dll` 与 `proxyclaw_hook32.dll`；`scripts/verify.py` 同步覆盖打包单测、无特权回环测试与提权端到端测试。

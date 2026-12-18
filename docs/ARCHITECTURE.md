@@ -160,10 +160,10 @@ tests/
   network_fakes/ dns_fakes/ projection_fakes/ - header fakes for the unit tests
 scripts/
   verify.py                          - one-shot: frontend lint/typecheck/tests/build + cpp build + ctest +
-                                       layering checks + real-WinDivert e2e (admin)
+                                       layering/packaging checks + loopback harnesses + real WinDivert/Hook/API e2e (admin)
 assets/
   proxyclaw.png / proxyclaw.ico /
-  proxyclaw.rc / proxyclaw.manifest  - Embedded Windows icon and UAC/DPI manifest
+  proxyclaw.rc / proxyclaw.manifest  - compile-time only: embedded Windows icon and UAC/DPI manifest (excluded from portable ZIP)
 ```
 
 ## Key Architectural Decisions
@@ -764,7 +764,7 @@ Push events (delivered via `WM_PUSH_TO_FRONTEND` → `PostWebMessageAsJson`,
 - **Build Release**: `cmake --build build --config Release`
 - **Build Debug**: `cmake --build build --config Debug`
 - **32-bit Hook DLL (WOW64)**: `cmake -S . -B build-hook32 -G "Visual Studio 18 2026" -A Win32 -DPROXYCLAW_HOOK32_ONLY=ON -DPROXYCLAW_DETOURS_DIR=... && cmake --build build-hook32 --config Release`
-- **Unit tests**: `ctest --test-dir build -C Release --output-on-failure` (28+ native CTest targets covering auth, DNS wire/policy/cache/manager, config, logging/UTF-8 decoding, diagnostics, projection, rules & burst suppression, concurrency, TCP/UDP redirect & duplex relay error classification, IPv6, hook protocol/pipes/busy-retry/ACL preflight, resource caps, latency histogram, process info cache & off-strand chain prefetch, and runtime state — see `CMakeLists.txt`; system libs include `ole32`, `oleaut32`, `taskschd`, and `advapi32`)
+- **Unit tests**: `ctest --test-dir build -C Release --output-on-failure --parallel 4` (28+ native CTest targets covering auth, DNS wire/policy/cache/manager, config, logging/UTF-8 decoding, diagnostics, projection, rules & burst suppression, concurrency, TCP/UDP redirect & duplex relay error classification, IPv6, hook protocol/pipes/busy-retry/ACL preflight, resource caps, latency histogram, process info cache & off-strand chain prefetch, and runtime state — see `CMakeLists.txt`; system libs include `ole32`, `oleaut32`, `taskschd`, and `advapi32`)
 - **Run** (admin required): `.\build\Release\proxyclaw.exe`
 - **Frontend dev**: `cd frontend && npm run dev`, then start proxyclaw.exe with `PROXYCLAW_DEV_URL=http://localhost:5173` and `--dev-hooks` (release builds ignore the variable otherwise; the window enters through `/api/session`, proxied by Vite)
 - **Frontend lint, typecheck, tests & build**: `cd frontend && npm run lint && npm run typecheck && npm test && npm run build` — works standalone without writing into `frontend/src/`; CMake generates `build/generated/frontend/version.ts` out-of-tree and Vite aliases `@/version` there when present (falling back to tracked `src/version.fallback.ts`).
@@ -787,17 +787,17 @@ The autostart Task Scheduler entry pins `--config <abs path>` explicitly so a sy
 ## Build notes
 
 - WinDivert and ETW process monitoring require administrator privileges. The UAC + PerMonitorV2 + UTF-8 `activeCodePage` manifest (`assets/proxyclaw.manifest`) is embedded via `assets/proxyclaw.rc` with `/MANIFEST:NO`.
-- ~35 translation units after the four-layer refactor. `CMakeLists.txt` enables `/MP` for parallel compilation; first clean build is noticeably longer than incremental builds.
+- ~35 translation units after the four-layer refactor. `CMakeLists.txt` enables `/MP` for parallel compilation and `PROXYCLAW_ENABLE_PCH` precompiled headers on `proxyclaw` (disabled in `windows-clangd` preset); first clean build is noticeably longer than incremental builds.
 - Frontend builds to static files served by cpp-httplib at runtime; dev mode uses Vite's proxy to port 18080.
 - Kill `proxyclaw.exe` before rebuilding (MSVC LNK1104 error otherwise).
-- `python scripts/verify.py` runs the frontend lint, typecheck, unit tests and build, the native build, `ctest`, the layering checks (`scripts/check_layering.py`, also run in CI), and the real-WinDivert e2e suites (`tests/e2e_rule_policy.py`, `tests/e2e_api_test.py`), each stage with its own timeout. The e2e stage needs an administrator shell; `--no-e2e` skips it. `--stress` adds the bounded stress smoke (`tests/stress_backend.py --ci`).
+- `python scripts/verify.py` runs the frontend lint, typecheck, unit tests and build, the native build (`--parallel 4`), `ctest --parallel 4`, the layering checks (`scripts/check_layering.py`, also run in CI), packaging script unit tests (`tests/test_packaging_scripts.py`), unprivileged loopback harnesses (`tests/run_proxy_health_tests.py`, `tests/run_dns_network_tests.py`), and the elevated e2e suites (`tests/e2e_rule_policy.py`, `tests/e2e_hook_mode.py`, `tests/e2e_api_test.py`), each stage with its own timeout. The e2e stage needs an administrator shell; `--no-e2e` skips only the elevated e2e suites (loopback harnesses still run). `--stress` adds the bounded stress smoke (`tests/stress_backend.py --ci`).
 
 ### E2E testing in CI
 
 `.github/workflows/release.yml` runs on every push and PR to `main` (split into `build` → `e2e` → `publish` jobs so fast unit/lint/build feedback arrives independently and release publishing is not blocked by transient e2e flakes):
 
 - **Build & unit job**:
-  - `scripts/check_layering.py`, frontend `npm run lint` / `npm run typecheck` / `npm test` / `npm run build` (using out-of-tree `build/generated/frontend/version.ts`), native x64 Release build (`proxyclaw.exe` + `proxyclaw_hook64.dll`), 32-bit WOW64 build (`proxyclaw_hook32.dll` + `hook32_probe.exe`), and `ctest` (all native unit tests);
+  - `scripts/check_layering.py`, `tests/test_packaging_scripts.py`, `.cache/` SDK download + `VCPKG_DEFAULT_BINARY_CACHE` caching via `actions/cache`, frontend `npm run lint` / `npm run typecheck` / `npm test` / `npm run build` (using out-of-tree `build/generated/frontend/version.ts`), native x64 Release build (`proxyclaw.exe` + `proxyclaw_hook64.dll`), 32-bit WOW64 build (`proxyclaw_hook32.dll` + `hook32_probe.exe`), and `ctest --parallel 4` (all native unit tests);
   - `tests/run_proxy_health_tests.py` and `tests/run_dns_network_tests.py` — the loopback harnesses (SOCKS5 relay, UDP cleanup, DNS forwarder);
 - **E2E job** (consumes the packaged portable zip, Python test deps installed via `pyproject.toml`):
   - `tests/e2e_rule_policy.py` — launches the built `proxyclaw.exe` with the real WinDivert driver and judges rules, SOCKS5 auth, UDP per-packet addressing, per-process UDP/TCP:53 DNS rewriting & bypass, IPv6 block/proxy, and the staged speed test by what actually leaves the machine;

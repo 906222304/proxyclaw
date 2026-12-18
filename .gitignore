@@ -27,6 +27,7 @@ Release/
 *.log
 
 # Misc
+.cache/
 *.bak
 *.tmp
 *.cache

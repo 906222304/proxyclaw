@@ -54,4 +54,4 @@ ctest --preset windows-vs2026
 
 ## License
 
-[MIT](LICENSE)。WinDivert 使用 LGPL v3，见 `WinDivert-2.2.2-A/LICENSE`。
+[MIT](LICENSE)。WinDivert 使用 LGPL v3，详见 [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES.md)（发布包内附 `licenses/WinDivert-LICENSE.txt`）。

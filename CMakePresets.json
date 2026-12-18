@@ -42,13 +42,9 @@
       "binaryDir": "${sourceDir}/build-clangd",
       "cacheVariables": {
         "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
-        "CMAKE_BUILD_TYPE": "Debug"
+        "CMAKE_BUILD_TYPE": "Debug",
+        "PROXYCLAW_ENABLE_PCH": "OFF"
       }
-    },
-    {
-      "name": "windows-vcpkg",
-      "displayName": "Windows x64 with vcpkg manifest mode (VCPKG_ROOT + vcpkg.json)",
-      "inherits": "windows"
     }
   ],
   "buildPresets": [

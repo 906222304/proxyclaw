@@ -54,4 +54,4 @@ Based on [Clew v0.10.0](https://github.com/ymonster/clew-proxy/tree/v0.10.0) by 
 
 ## License
 
-[MIT](LICENSE). WinDivert is LGPL v3, see `WinDivert-2.2.2-A/LICENSE`.
+[MIT](LICENSE). WinDivert is LGPL v3; see [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES.md) (`licenses/WinDivert-LICENSE.txt` in release archives).

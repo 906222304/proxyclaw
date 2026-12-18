@@ -71,8 +71,19 @@ jobs:
           "version=$version" >> $env:GITHUB_OUTPUT
       - name: Check source layering
         run: python scripts/check_layering.py
+      - name: Run packaging script unit tests
+        run: python tests/test_packaging_scripts.py
+      - name: Cache SDK downloads and vcpkg binary archives
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: |
+            .cache/release-deps
+            .cache/vcpkg-archives
+          key: deps-${{ runner.os }}-vs2026-${{ hashFiles('vcpkg.json', 'scripts/prepare_release_deps.py') }}
+          restore-keys: |
+            deps-${{ runner.os }}-vs2026-
       - name: Restore verified SDK dependencies (WinDivert, Detours, WebView2)
-        run: python scripts/prepare_release_deps.py
+        run: python scripts/prepare_release_deps.py --cache-dir .cache/release-deps
       - name: Configure native build (vcpkg manifest) and generate out-of-tree version
         shell: pwsh
         env:
@@ -83,6 +94,8 @@ jobs:
           if (-not $vcpkg -or -not (Test-Path "$vcpkg/scripts/buildsystems/vcpkg.cmake")) {
             throw "vcpkg toolchain not found (VCPKG_ROOT=$env:VCPKG_ROOT, VCPKG_INSTALLATION_ROOT=$env:VCPKG_INSTALLATION_ROOT)"
           }
+          New-Item -ItemType Directory -Force .cache/vcpkg-archives | Out-Null
+          $env:VCPKG_DEFAULT_BINARY_CACHE = (Join-Path $PWD '.cache/vcpkg-archives')
           cmake -S . -B build -G "Visual Studio 18 2026" -A x64 `
             -DCMAKE_TOOLCHAIN_FILE="$vcpkg/scripts/buildsystems/vcpkg.cmake" `
             -DVCPKG_TARGET_TRIPLET=x64-windows-static `
@@ -115,11 +128,9 @@ jobs:
         env:
           VCPKG_DISABLE_METRICS: '1'
         run: |
-          cmake -S . -B build
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cmake --build build --config Release --parallel 4
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          ctest --test-dir build -C Release --output-on-failure
+          ctest --test-dir build -C Release --output-on-failure --parallel 4
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Build 32-bit Hook DLL (WOW64) and e2e probe
         shell: pwsh

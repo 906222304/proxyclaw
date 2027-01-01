@@ -8,6 +8,7 @@
 
 | 日期 | 方向 | 状态 |
 |---|---|---|
+| 2027-01-01 | 配置损坏不阻止启动（隔离 + 回退 .bak） | 待定 |
 | 2026-12-31 | API 会话令牌 RNG 失败时拒绝启动 | 待定 |
 | 2026-12-30 | Dependabot（Actions + npm） | 重复（同 12-14） |
 | 2026-12-29 | 规则命中统计 | 待定 |
@@ -38,6 +39,13 @@
 | 2026-11-13 | IPv6 未接管行仅标注 | 已拒绝（改做 IPv6 回落与完整代理） |
 
 ## 详情（待定项）
+
+### 2027-01-01 配置损坏不阻止启动（隔离坏文件 + 回退上次可用副本）
+- 现状：`config_manager.hpp:55-77` JSON 解析失败只返回 false，`app.cpp:112-114` 直接 throw，程序无法启动；`save()`（:99-113）`flush()` 后 rename，无 fsync、无 `.bak`。
+- 改动：save 前把现有可解析文件复制为 `proxyclaw.json.bak` 并 FlushFileBuffers；load 失败时把坏文件改名 `proxyclaw.json.corrupt-<时间>`，依次尝试 .bak、默认值，并在 UI/诊断包提示。
+- 验收：test_config_migration.cpp 新增用例——截断/空文件启动回退 .bak；.bak 也坏则默认值启动且保留 corrupt 文件；正常路径行为不变。
+- 风险：回退到旧配置可能让用户误以为最新修改丢失（需明确提示）；默认值启动会改变拦截规则，需默认安全（不代理）。
+- 参考：Clash Verge Rev PR #8780（可恢复的中断写入、备份还原先校验）。
 
 ### 2026-12-31 API 会话令牌 RNG 失败时拒绝启动
 - 现状：`src/transport/http_api_server.cpp:46-52` BCryptGenRandom 失败后用 QPC^PID 填充令牌，可预测；该令牌是 127.0.0.1 API 唯一鉴权（:72-73）。

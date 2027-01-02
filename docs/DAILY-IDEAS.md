@@ -8,6 +8,7 @@
 
 | 日期 | 方向 | 状态 |
 |---|---|---|
+| 2027-01-02 | 多播/广播/链路本地始终直连（WinDivert 路径） | 待定 |
 | 2027-01-01 | 配置损坏不阻止启动（隔离 + 回退 .bak） | 待定 |
 | 2026-12-31 | API 会话令牌 RNG 失败时拒绝启动 | 待定 |
 | 2026-12-30 | Dependabot（Actions + npm） | 重复（同 12-14） |
@@ -39,6 +40,13 @@
 | 2026-11-13 | IPv6 未接管行仅标注 | 已拒绝（改做 IPv6 回落与完整代理） |
 
 ## 详情（待定项）
+
+### 2027-01-02 多播/广播/链路本地目标始终直连（WinDivert 路径）
+- 现状：`src/config/types.hpp:583-589` 的 default_exclude_cidrs 可被用户改掉；硬保护只在 hook（`src/hook_dll/hook_dll.cpp:512`、`src/hook/hook_mode.cpp:36`）与 DNS（`src/core/ip_family.hpp:62`），WinDivert 判定路径未见对 224.0.0.0/4、255.255.255.255、169.254/16 的硬编码直连。
+- 改动：判定入口对多播、受限广播、链路本地始终直连并记原因；可选按网卡（GetAdaptersAddresses，`system_dns.hpp:111` 已有用法）识别本网段定向广播，不再靠 .255 后缀。
+- 验收：规则「代理全部」+ 清空排除列表时，发往 224.0.0.251、255.255.255.255、本网段广播的 UDP 仍直连；决策日志有原因；CTest 覆盖。
+- 风险：个别用户想代理多播（极少）；网卡变化需刷新广播地址缓存。
+- 参考：ProxyBridge Windows 4.4.1（2027-01-01）https://github.com/InterceptSuite/ProxyBridge/releases/tag/v4.4.1_Windows
 
 ### 2027-01-01 配置损坏不阻止启动（隔离坏文件 + 回退上次可用副本）
 - 现状：`config_manager.hpp:55-77` JSON 解析失败只返回 false，`app.cpp:112-114` 直接 throw，程序无法启动；`save()`（:99-113）`flush()` 后 rename，无 fsync、无 `.bak`。
